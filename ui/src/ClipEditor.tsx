@@ -607,7 +607,37 @@ export default function ClipEditor({
                   opacity: comparePosition <= 0 ? 0 : 1,
                 }}
               />
-              <div className="preview-compare-divider" style={{ left: `${comparePosition}%` }}>
+              <div
+                className="preview-compare-divider"
+                style={{ left: `${comparePosition}%` }}
+                role="slider"
+                aria-label="Drag to compare original and edited preview"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={comparePosition}
+                tabIndex={0}
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  const rect = e.currentTarget.parentElement!.getBoundingClientRect();
+                  setComparePosition(Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100)));
+                }}
+                onPointerMove={(e) => {
+                  if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+                  const rect = e.currentTarget.parentElement!.getBoundingClientRect();
+                  setComparePosition(Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100)));
+                }}
+                onPointerUp={(e) => {
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+                  e.stopPropagation();
+                }}
+                onClick={(e) => e.stopPropagation()}
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowLeft") setComparePosition((p) => Math.max(0, p - 2));
+                  if (e.key === "ArrowRight") setComparePosition((p) => Math.min(100, p + 2));
+                }}
+              >
                 <span className="preview-compare-grip">↔</span>
               </div>
               <div className="preview-compare-label original">Source</div>
@@ -617,9 +647,12 @@ export default function ClipEditor({
                 type="range"
                 min="0"
                 max="100"
+                step="1"
                 value={comparePosition}
                 aria-label="Original and edited preview split"
+                onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => e.stopPropagation()}
+                onInput={(e) => setComparePosition(Number(e.currentTarget.value))}
                 onChange={(e) => setComparePosition(Number(e.target.value))}
               />
               {burnTelemetry && (

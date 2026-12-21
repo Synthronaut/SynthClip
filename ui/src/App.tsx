@@ -511,6 +511,15 @@ export default function App() {
 
         {tab === "games" && !editingClip && (
           <>
+            {(selectedGame || browsingOther) ? (
+              <div className="page-header">
+                <div>
+                  <button className="btn btn-sm" onClick={() => setSelectedGameId(null)}>← Games</button>
+                  <h1 style={{ marginTop: 12 }}>{selectedGame?.name || "Other recordings"}</h1>
+                  <p>{browserClips.length} clip{browserClips.length === 1 ? "" : "s"}</p>
+                </div>
+              </div>
+            ) : (
             <div className="page-header">
               <div>
                 <h1>Games</h1>
@@ -522,8 +531,9 @@ export default function App() {
                 </button>
               </div>
             </div>
+            )}
 
-            {games.length === 0 ? (
+            {!selectedGame && !browsingOther && (games.length === 0 ? (
               <div className="card empty-state">
                 Detecting installed games...
               </div>
@@ -580,21 +590,12 @@ export default function App() {
                   </div>
                 ))}
               </div>
-            )}
+            ))}
 
             {(selectedGame || browsingOther) && (
               <section className="game-clips-panel">
-                <div className="game-clips-header">
-                  <div>
-                    <h2>{selectedGame?.name || "Other recordings"}</h2>
-                    <p>{browserClips.length} clip{browserClips.length === 1 ? "" : "s"} in this collection</p>
-                  </div>
-                  <button className="btn btn-sm" onClick={() => selectedGame ? invoke("open_game_clips", { game: selectedGame.name }) : invoke("open_folder", { path: config?.clips_dir ?? "D:\\SynthClip\\clips" })}>
-                    <FolderOpen size={13} /> Open recordings folder
-                  </button>
-                </div>
                 {browserClips.length === 0 ? (
-                  <div className="empty-state compact-empty">No recordings in this collection yet.</div>
+                  <div className="empty-state compact-empty">No clips in this collection yet.</div>
                 ) : (
                   <div className="game-clip-list">
                     {browserClips.map((c) => {
@@ -619,7 +620,7 @@ export default function App() {
               </section>
             )}
 
-            <section className={`game-clips-panel other-recordings-panel ${browsingOther ? "selected" : ""}`} onClick={() => setSelectedGameId("__other__")}>
+            {!selectedGame && !browsingOther && <section className="game-clips-panel other-recordings-panel" onClick={() => setSelectedGameId("__other__")} role="button" tabIndex={0} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") setSelectedGameId("__other__"); }}>
               <div className="game-clips-header">
                 <div>
                   <h2>Other recordings</h2>
@@ -627,7 +628,7 @@ export default function App() {
                 </div>
               </div>
               {otherClips.length === 0 ? <div className="other-recordings-empty">No unassociated recordings.</div> : <div className="other-recordings-empty">{otherClips.length} unassociated recording(s) available.</div>}
-            </section>
+            </section>}
           </>
         )}
 

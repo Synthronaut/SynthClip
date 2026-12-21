@@ -816,7 +816,9 @@ html, body, #root {
   z-index: 7;
   background: #fff;
   box-shadow: 0 0 12px rgba(0,0,0,.8);
-  pointer-events: none;
+  pointer-events: auto;
+  cursor: col-resize;
+  touch-action: none;
 }
 .preview-compare-grip {
   position: absolute;
@@ -832,6 +834,7 @@ html, body, #root {
   border: 1px solid rgba(255,255,255,.75);
   color: #fff;
   font-size: 14px;
+  pointer-events: none;
 }
 
 .editor-hud-badge {
