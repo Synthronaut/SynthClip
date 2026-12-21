@@ -1,0 +1,612 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod audio;
+mod capture;
+mod chimes;
+mod hotkeys;
+mod nvenc;
+mod nvenc_ffi;
+mod ring_buffer;
+mod telemetry;
+mod tray;
+
+use anyhow::Result;
+use capture::DxgiCapture;
+use chrono::Utc;
+use clap::{Parser, ValueEnum};
+use hotkeys::HotkeyEvent;
+use nvenc::NvencEncoder;
+use ring_buffer::RingBuffer;
+use std::fs::{self, OpenOptions};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+use synthclip_common::{
+    default_cmd_dir, default_config_path, default_logs_dir, default_status_path, Codec,
+    DaemonStatus, NvencPreset, SynthClipConfig,
+};
+use telemetry::TelemetryCollector;
+use tracing::{error, info, warn};
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliCodec {
+    H264,
+    Hevc,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliPreset {
+    P1,
+    P2,
+    P3,
+    P4,
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "synthclip-daemon",
+    about = "Ultra-light silent zero-copy D3D11 -> NVENC gameplay capture daemon"
+)]
+struct Cli {
+    #[arg(long)]
+    config: Option<PathBuf>,
+    #[arg(long)]
+    dump_default_config: bool,
+    #[arg(long, value_enum)]
+    codec: Option<CliCodec>,
+    #[arg(long, value_enum)]
+    preset: Option<CliPreset>,
+    #[arg(long)]
+    width: Option<u32>,
+    #[arg(long)]
+    height: Option<u32>,
+    #[arg(long)]
+    fps: Option<u32>,
+    #[arg(long)]
+    bitrate_kbps: Option<u32>,
+    #[arg(long)]
+    segment_seconds: Option<u32>,
+    #[arg(long)]
+    replay_buffer_seconds: Option<u32>,
+    #[arg(long)]
+    monitor: Option<u32>,
+    #[arg(long)]
+    buffer_dir: Option<PathBuf>,
+    #[arg(long)]
+    clips_dir: Option<PathBuf>,
+    #[arg(long)]
+    duration_secs: Option<u64>,
+    #[arg(long)]
+    save_on_exit: bool,
+    #[arg(long)]
+    no_chimes: bool,
+    #[arg(long)]
+    no_hotkeys: bool,
+    #[arg(long)]
+    no_tray: bool,
+}
+
+fn process_working_set_mb() -> f64 {
+    unsafe {
+        let mut pmc = PROCESS_MEMORY_COUNTERS::default();
+        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb).is_ok() {
+            pmc.WorkingSetSize as f64 / (1024.0 * 1024.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+fn foreground_window_title() -> String {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return String::new();
+        }
+        let mut buf = [0u16; 256];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len > 0 {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            String::new()
+        }
+    }
+}
+
+fn poll_cmd_mailbox() -> Vec<String> {
+    let dir = default_cmd_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("cmd"))
+        .collect();
+    paths.sort();
+
+    let mut cmds = Vec::new();
+    for p in paths {
+        if let Ok(text) = fs::read_to_string(&p) {
+            let trimmed = text.trim().to_string();
+            if !trimmed.is_empty() {
+                cmds.push(trimmed);
+            }
+        }
+        let _ = fs::remove_file(&p);
+    }
+    cmds
+}
+
+fn write_status(status: &DaemonStatus) {
+    let path = default_status_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(status) {
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, &json).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn init_logging() {
+    let log_dir = default_logs_dir();
+    let _ = fs::create_dir_all(&log_dir);
+    let log_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_dir.join("daemon.log"));
+
+    if let Ok(file) = log_file {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            )
+            .with_target(false)
+            .with_ansi(false)
+            .with_writer(Arc::new(file))
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt().with_target(false).try_init();
+    }
+}
+
+fn main() -> Result<()> {
+    init_logging();
+    let cli = Cli::parse();
+
+    if cli.dump_default_config {
+        let text = SynthClipConfig::default()
+            .to_toml_pretty()
+            .map_err(anyhow::Error::msg)?;
+        print!("{text}");
+        return Ok(());
+    }
+
+    let cfg_path = cli.config.unwrap_or_else(default_config_path);
+    let mut cfg = SynthClipConfig::load_or_default(Some(&cfg_path)).unwrap_or_default();
+    if !cfg_path.exists() {
+        let _ = cfg.save_to(&cfg_path);
+    }
+
+    if let Some(c) = cli.codec {
+        cfg.codec = match c {
+            CliCodec::H264 => Codec::H264,
+            CliCodec::Hevc => Codec::Hevc,
+        };
+    }
+    if let Some(p) = cli.preset {
+        cfg.preset = match p {
+            CliPreset::P1 => NvencPreset::P1,
+            CliPreset::P2 => NvencPreset::P2,
+            CliPreset::P3 => NvencPreset::P3,
+            CliPreset::P4 => NvencPreset::P4,
+        };
+    }
+    if let Some(w) = cli.width {
+        cfg.width = w;
+    }
+    if let Some(h) = cli.height {
+        cfg.height = h;
+    }
+    if let Some(f) = cli.fps {
+        cfg.fps = f.max(1);
+    }
+    if let Some(b) = cli.bitrate_kbps {
+        cfg.bitrate_kbps = b;
+    }
+    if let Some(s) = cli.segment_seconds {
+        cfg.segment_seconds = s.max(1);
+    }
+    if let Some(r) = cli.replay_buffer_seconds {
+        cfg.replay_buffer_seconds = r.max(cfg.segment_seconds);
+    }
+    if let Some(m) = cli.monitor {
+        cfg.monitor_index = m;
+    }
+    if let Some(bd) = cli.buffer_dir {
+        cfg.buffer_dir = bd;
+    }
+    if let Some(cd) = cli.clips_dir {
+        cfg.clips_dir = cd;
+    }
+    if cli.no_chimes {
+        cfg.chimes_enabled = false;
+    }
+
+    let _ = fs::create_dir_all(default_cmd_dir());
+
+    info!("=== SynthClip Daemon started (silent tray + zero-copy NVENC) ===");
+
+    let running = Arc::new(AtomicBool::new(true));
+    {
+        let r = running.clone();
+        let _ = ctrlc::set_handler(move || {
+            r.store(false, Ordering::SeqCst);
+        });
+    }
+
+    let (hotkey_tx, hotkey_rx) = mpsc::channel::<HotkeyEvent>();
+    let _hotkey_handle = if !cli.no_hotkeys {
+        Some(hotkeys::spawn_hotkey_thread(hotkey_tx.clone()))
+    } else {
+        None
+    };
+    let _tray_handle = if !cli.no_tray {
+        Some(tray::spawn_tray_thread(hotkey_tx, cfg.clips_dir.clone()))
+    } else {
+        None
+    };
+
+    let mut capture = DxgiCapture::new(cfg.monitor_index, cfg.width, cfg.height, cfg.fps)?;
+    let mut encoder = NvencEncoder::new(
+        &capture.device,
+        capture.nv12_texture.clone(),
+        capture.out_width,
+        capture.out_height,
+        cfg.fps,
+        cfg.bitrate_kbps,
+        cfg.segment_seconds,
+        cfg.codec,
+        cfg.preset,
+    )?;
+    let mut ring = RingBuffer::new(
+        &cfg.buffer_dir,
+        &cfg.clips_dir,
+        cfg.codec,
+        cfg.preset,
+        capture.out_width,
+        capture.out_height,
+        cfg.fps,
+        cfg.bitrate_kbps,
+        cfg.segment_seconds,
+        cfg.replay_buffer_seconds,
+    )?;
+    let mut telemetry = TelemetryCollector::new();
+    let mic_muted_flag = Arc::new(AtomicBool::new(false));
+    let mut audio_mgr = audio::AudioCaptureManager::start(cfg.replay_buffer_seconds, mic_muted_flag.clone());
+
+    chimes::play_start(cfg.chimes_enabled);
+
+    let frame_interval = Duration::from_secs_f64(1.0 / cfg.fps as f64);
+    let started_at = Instant::now();
+    let mut next_frame_at = started_at;
+    let mut last_status_at = started_at - Duration::from_secs(2);
+    let mut last_telemetry_at = started_at;
+    let mut stats_frames: u64 = 0;
+    let mut stats_encode_us: u64 = 0;
+    let mut stats_bytes: u64 = 0;
+    let mut last_fps = cfg.fps as f64;
+    let mut last_enc_ms = 0.0;
+    let mut last_mbps = 0.0;
+    let mut last_frame_time_ms = (1000.0 / cfg.fps as f64) as f32;
+    let mut last_sample = telemetry.sample(0.0, last_frame_time_ms);
+    let mut dropped_ticks: u64 = 0;
+    let mut mic_muted = false;
+    let mut manual_recording = false;
+    let mut killed_by_hotkey = false;
+    let mut last_saved_clip: Option<String> = None;
+    let mut last_error: Option<String> = None;
+    let mut last_tray_state = tray::TrayState::Recording;
+
+    let mut pending_events: Vec<HotkeyEvent> = Vec::new();
+
+    while running.load(Ordering::Relaxed) {
+        if let Some(limit_s) = cli.duration_secs {
+            if started_at.elapsed() >= Duration::from_secs(limit_s) {
+                info!("Reached --duration-secs={limit_s}; stopping cleanly");
+                break;
+            }
+        }
+
+        // Gather hotkey/tray events.
+        while let Ok(ev) = hotkey_rx.try_recv() {
+            pending_events.push(ev);
+        }
+
+        // Gather command mailbox commands from UI/CLI.
+        for cmd in poll_cmd_mailbox() {
+            match cmd.as_str() {
+                "save" => pending_events.push(HotkeyEvent::SaveReplay),
+                "bookmark" => pending_events.push(HotkeyEvent::Bookmark),
+                "toggle_manual" => pending_events.push(HotkeyEvent::ToggleManual),
+                "toggle_mic" => pending_events.push(HotkeyEvent::ToggleMic),
+                "dump_discord" => pending_events.push(HotkeyEvent::DumpDiscord),
+                "tag_issue" => pending_events.push(HotkeyEvent::TagIssue),
+                "quit" => pending_events.push(HotkeyEvent::KillSwitch),
+                "recover_orphans" => match ring.recover_orphans() {
+                    Ok(Some(p)) => {
+                        last_saved_clip = p.file_name().map(|s| s.to_string_lossy().to_string());
+                        chimes::play_saved(cfg.chimes_enabled);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        error!("Orphan recovery failed: {e}");
+                        last_error = Some(e.to_string());
+                    }
+                },
+                "discard_orphans" => {
+                    ring.discard_orphans();
+                    info!("Orphaned crash segments discarded");
+                }
+                "reload_config" => {
+                    if let Ok(new_cfg) = SynthClipConfig::load_or_default(Some(&cfg_path)) {
+                        cfg.privacy_shield_enabled = new_cfg.privacy_shield_enabled;
+                        cfg.telemetry_enabled = new_cfg.telemetry_enabled;
+                        cfg.chimes_enabled = new_cfg.chimes_enabled;
+                        info!("Config reloaded (privacy_shield={}, telemetry={})", cfg.privacy_shield_enabled, cfg.telemetry_enabled);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for ev in pending_events.drain(..) {
+            match ev {
+                HotkeyEvent::SaveReplay => {
+                    let fg = foreground_window_title();
+                    let game = if fg.is_empty() { None } else { Some(fg) };
+                    match ring.save_replay(game, Some(&audio_mgr)) {
+                        Ok(path) => {
+                            last_saved_clip =
+                                path.file_name().map(|s| s.to_string_lossy().to_string());
+                            last_error = None;
+                            chimes::play_saved(cfg.chimes_enabled);
+                        }
+                        Err(e) => {
+                            error!("Save replay failed: {e}");
+                            last_error = Some(e.to_string());
+                            chimes::play_error(cfg.chimes_enabled);
+                        }
+                    }
+                }
+                HotkeyEvent::Bookmark => {
+                    ring.drop_bookmark("User bookmark (Alt+Num2)");
+                    info!("Bookmark dropped");
+                    chimes::play_bookmark(cfg.chimes_enabled);
+                }
+                HotkeyEvent::ToggleManual => {
+                    manual_recording = !manual_recording;
+                    info!("Manual continuous recording: {manual_recording}");
+                    chimes::play_mic_toggle(cfg.chimes_enabled);
+                }
+                HotkeyEvent::ToggleMic => {
+                    mic_muted = !mic_muted;
+                    mic_muted_flag.store(mic_muted, Ordering::SeqCst);
+                    info!("Mic track muted: {mic_muted}");
+                    chimes::play_mic_toggle(cfg.chimes_enabled);
+                }
+                HotkeyEvent::DumpDiscord => {
+                    let stamp = Utc::now().format("%Y%m%d_%H%M%S");
+                    let out_dir = cfg.clips_dir.join(format!("voice_{stamp}"));
+                    let _ = fs::create_dir_all(&out_dir);
+                    let d_wav = out_dir.join("_desktop.wav");
+                    let m_wav = out_dir.join("_mic.wav");
+                    let (hd, hm) = audio_mgr.dump_tracks(&d_wav, &m_wav, (cfg.discord_buffer_minutes * 60) as f64);
+                    if hd || hm {
+                        if let Some(ffmpeg) = synthclip_common::find_ffmpeg() {
+                            let mp3 = out_dir.join(format!("voice_{stamp}.mp3"));
+                            let mut cmd = std::process::Command::new(ffmpeg);
+                            cmd.args(["-y", "-loglevel", "error"]);
+                            if hd && hm {
+                                cmd.arg("-i").arg(&d_wav).arg("-i").arg(&m_wav)
+                                   .args(["-filter_complex", "amix=inputs=2:duration=longest", "-b:a", "128k"]);
+                            } else if hd {
+                                cmd.arg("-i").arg(&d_wav).args(["-b:a", "128k"]);
+                            } else {
+                                cmd.arg("-i").arg(&m_wav).args(["-b:a", "128k"]);
+                            }
+                            let _ = cmd.arg(&mp3).status();
+                            let _ = fs::remove_file(&d_wav);
+                            let _ = fs::remove_file(&m_wav);
+                            last_saved_clip = Some(format!("voice_{stamp}.mp3"));
+                            info!("Saved Discord/voice buffer -> {}", mp3.display());
+                        }
+                        chimes::play_saved(cfg.chimes_enabled);
+                    } else {
+                        warn!("No audio buffered yet for Discord dump");
+                        chimes::play_error(cfg.chimes_enabled);
+                    }
+                }
+                HotkeyEvent::TagIssue => {
+                    ring.tag_hardware_issue("User-tagged stutter / hardware issue (Alt+Num6)");
+                    info!("Hardware issue tagged");
+                    chimes::play_tag(cfg.chimes_enabled);
+                }
+                HotkeyEvent::KillSwitch => {
+                    warn!("Kill Switch triggered — tearing down capture & freeing 100% GPU");
+                    killed_by_hotkey = true;
+                    running.store(false, Ordering::SeqCst);
+                    break;
+                }
+            }
+        }
+        if !running.load(Ordering::Relaxed) {
+            break;
+        }
+
+        // Frame pacing (zero busy spin).
+        let now = Instant::now();
+        if now < next_frame_at {
+            let sleep_for = next_frame_at - now;
+            if sleep_for > Duration::from_millis(2) {
+                std::thread::sleep(sleep_for - Duration::from_millis(1));
+            }
+            while Instant::now() < next_frame_at {
+                std::hint::spin_loop();
+            }
+        }
+        next_frame_at += frame_interval;
+        let after_wait = Instant::now();
+        if after_wait > next_frame_at + frame_interval {
+            let behind = ((after_wait - next_frame_at).as_secs_f64() * cfg.fps as f64) as u64;
+            dropped_ticks += behind;
+            next_frame_at = after_wait + frame_interval;
+        }
+
+        // Alt-Tab Privacy Shield: hold last frame cleanly when toggled on and focused on a browser/desktop.
+        let fg_title = foreground_window_title();
+        let privacy_paused = cfg.privacy_shield_enabled
+            && (fg_title.is_empty()
+                || fg_title.contains("Chrome")
+                || fg_title.contains("Edge")
+                || fg_title.contains("Firefox")
+                || fg_title.contains("Discord")
+                || fg_title.contains("Settings"));
+
+        if !privacy_paused {
+            let ready = match capture.capture_to_nv12(0) {
+                Ok(r) => r,
+                Err(e) => {
+                    error!("Capture error: {e}");
+                    last_error = Some(e.to_string());
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+            };
+            if !ready {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+        }
+
+        let force_idr = ring.needs_new_segment();
+        let enc_t0 = Instant::now();
+        match encoder.encode_frame(force_idr) {
+            Ok(pkt) => {
+                let enc_us = enc_t0.elapsed().as_micros() as u64;
+                last_frame_time_ms = (enc_us as f32) / 1000.0;
+                if let Err(e) = ring.write_packet(&pkt.bytes, pkt.is_idr) {
+                    error!("Ring buffer write error: {e}");
+                }
+                stats_frames += 1;
+                stats_encode_us += enc_us;
+                stats_bytes += pkt.bytes.len() as u64;
+            }
+            Err(e) => {
+                error!("NVENC encode error: {e}");
+                last_error = Some(e.to_string());
+            }
+        }
+
+        // 1 Hz hardware telemetry sidecar sampling (NVML + RAM + CPU).
+        if cfg.telemetry_enabled && last_telemetry_at.elapsed() >= Duration::from_secs(1) {
+            last_sample = telemetry.sample(started_at.elapsed().as_secs_f64(), last_frame_time_ms);
+            ring.push_telemetry(last_sample.clone());
+            last_telemetry_at = Instant::now();
+        }
+
+        // Write live heartbeat status JSON once per second for the UI.
+        if last_status_at.elapsed() >= Duration::from_secs(1) {
+            let elapsed_s = last_status_at.elapsed().as_secs_f64().max(0.001);
+            if stats_frames > 0 {
+                last_fps = stats_frames as f64 / elapsed_s;
+                last_enc_ms = (stats_encode_us as f64 / stats_frames as f64) / 1000.0;
+                last_mbps = (stats_bytes as f64 * 8.0) / (elapsed_s * 1_000_000.0);
+                stats_frames = 0;
+                stats_encode_us = 0;
+                stats_bytes = 0;
+            }
+            let status = DaemonStatus {
+                running: true,
+                pid: std::process::id(),
+                updated_at: Utc::now().to_rfc3339(),
+                state: if privacy_paused {
+                    "privacy_paused".to_string()
+                } else if manual_recording {
+                    "manual".to_string()
+                } else {
+                    "recording".to_string()
+                },
+                fps: (last_fps * 10.0).round() / 10.0,
+                encode_ms: (last_enc_ms * 100.0).round() / 100.0,
+                bitrate_mbps: (last_mbps * 100.0).round() / 100.0,
+                ram_mb: (process_working_set_mb() * 10.0).round() / 10.0,
+                vram_used_mb: last_sample.vram_used_mb,
+                vram_total_mb: last_sample.vram_total_mb,
+                gpu_util_pct: last_sample.gpu_util_pct,
+                gpu_temp_c: last_sample.gpu_temp_c,
+                cpu_pct: last_sample.cpu_pct,
+                active_segments: ring.active_segment_count(),
+                buffer_seconds: (ring.buffer_seconds() * 10.0).round() / 10.0,
+                dropped_ticks,
+                mic_muted,
+                manual_recording,
+                privacy_shield_active: privacy_paused,
+                pending_bookmarks: ring.pending_bookmark_count(),
+                pending_hardware_tags: ring.pending_tag_count(),
+                orphaned_segments: ring.orphaned_count,
+                last_saved_clip: last_saved_clip.clone(),
+                last_error: last_error.clone(),
+                active_window_title: fg_title,
+                codec: cfg.codec.as_str().to_uppercase(),
+                preset: cfg.preset.as_str().to_uppercase(),
+                resolution: format!("{}x{}@{}", capture.out_width, capture.out_height, cfg.fps),
+            };
+            write_status(&status);
+            let desired_tray = if privacy_paused {
+                tray::TrayState::Paused
+            } else if mic_muted {
+                tray::TrayState::Muted
+            } else {
+                tray::TrayState::Recording
+            };
+            if desired_tray != last_tray_state {
+                tray::set_tray_state(desired_tray);
+                last_tray_state = desired_tray;
+            }
+            last_status_at = Instant::now();
+        }
+    }
+
+    if cli.save_on_exit && !killed_by_hotkey {
+        let _ = ring.save_replay(None, Some(&audio_mgr));
+    }
+
+    audio_mgr.stop();
+    drop(encoder);
+    drop(capture);
+
+    if killed_by_hotkey {
+        ring.cleanup_active();
+        chimes::play_kill(cfg.chimes_enabled);
+    }
+
+    write_status(&DaemonStatus {
+        running: false,
+        state: "stopped".to_string(),
+        updated_at: Utc::now().to_rfc3339(),
+        ..Default::default()
+    });
+
+    info!("Daemon stopped cleanly");
+    Ok(())
+}

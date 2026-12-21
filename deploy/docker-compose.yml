@@ -1,0 +1,28 @@
+services:
+  fireshare:
+    image: shaneisrael/fireshare:latest-lite
+    container_name: synthclip-fireshare
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5020:80"
+    environment:
+      - PUID=${PUID:-1001}
+      - PGID=${PGID:-1001}
+      - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env}
+      - DOMAIN=${DOMAIN:-synthclip.158-101-88-35.sslip.io}
+      - ENABLE_TRANSCODING=${ENABLE_TRANSCODING:-true}
+      - TRANSCODE_GPU=false
+      - MINUTES_BETWEEN_VIDEO_SCANS=${MINUTES_BETWEEN_VIDEO_SCANS:-5}
+      - PADDED_VIDEO_LINKS=${PADDED_VIDEO_LINKS:-false}
+    volumes:
+      - ./data:/data
+      - ./processed:/processed
+      - ./videos:/videos
+      - ./images:/images
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:80/', timeout=4)\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

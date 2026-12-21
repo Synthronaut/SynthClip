@@ -1,0 +1,24 @@
+# Secrets & local env
+.env
+deploy/.env
+*.key
+*.pem
+*.ppk
+
+# Rust / Tauri build outputs (Phase 2+)
+target/
+ui/node_modules/
+ui/dist/
+
+# Local captures, telemetry, temp buffers
+*.mkv
+*.mp4
+*.opus
+*.telemetry.jsonl
+*.meta.json
+buffer/
+clips/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
