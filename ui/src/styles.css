@@ -493,6 +493,7 @@ html, body, #root {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 14px;
+  flex: 0 0 auto;
 }
 
 .game-card {
@@ -509,6 +510,46 @@ html, body, #root {
   transform: translateY(-2px);
   border-color: rgba(46, 230, 214, 0.35);
 }
+
+.game-card.selected {
+  border-color: var(--cyan);
+  box-shadow: 0 0 0 1px rgba(46, 230, 214, .28), 0 14px 30px rgba(0,0,0,.22);
+}
+
+.game-clips-panel {
+  margin-top: 18px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  display: block;
+  flex: 0 0 auto;
+  position: relative;
+  z-index: 2;
+  color: var(--text);
+}
+.game-clips-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 16px 18px;
+  min-height: 68px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-surface);
+}
+.game-clips-header h2 { color: var(--text); font-size: 16px; font-weight: 600; }
+.game-clips-header p { color: var(--text-muted); font-size: 11.5px; margin-top: 4px; }
+.game-clip-list { display: flex; flex-direction: column; background: var(--bg-surface); }
+.game-clip-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; min-height: 68px; padding: 13px 18px; border-bottom: 1px solid var(--border); background: var(--bg-surface); }
+.game-clip-row:last-child { border-bottom: 0; }
+.game-clip-row strong { color: var(--text); font-size: 12.5px; }
+.game-clip-row small { display: block; color: var(--text-muted); font-size: 11px; margin-top: 4px; }
+.game-clip-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+.compact-empty { padding: 26px 18px; }
+.other-recordings-panel { opacity: .82; cursor: pointer; }
+.other-recordings-panel.selected { opacity: 1; border-color: var(--cyan); }
+.other-recordings-empty { padding: 14px 18px; color: var(--text-muted); font-size: 12px; }
 
 .game-cover {
   position: relative;
@@ -767,6 +808,31 @@ html, body, #root {
 
 .preview-compare-label.original { left: 12px; color: #f5b942; }
 .preview-compare-label.edited { right: 12px; color: var(--cyan); }
+.preview-compare-divider {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  z-index: 7;
+  background: #fff;
+  box-shadow: 0 0 12px rgba(0,0,0,.8);
+  pointer-events: none;
+}
+.preview-compare-grip {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: rgba(10,13,18,.9);
+  border: 1px solid rgba(255,255,255,.75);
+  color: #fff;
+  font-size: 14px;
+}
 
 .editor-hud-badge {
   position: absolute;
@@ -1107,6 +1173,7 @@ html, body, #root {
 }
 
 .timeline-lane.lane-hidden { opacity: .38; }
+.timeline-lane.lane-selected .lane-label { color: var(--cyan); }
 .lane-label {
   border: 0;
   background: transparent;
@@ -1150,11 +1217,22 @@ html, body, #root {
   z-index: 2;
   opacity: .88;
 }
+.audio-selection {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  background: rgba(46,230,214,.25);
+  border: 1px solid var(--cyan);
+  border-radius: 4px;
+  z-index: 3;
+  pointer-events: none;
+}
 .censor-silence { background: rgba(255,92,118,.68); border: 1px solid #ff5c76; }
 .censor-beep { background: rgba(245,185,66,.72); border: 1px solid #f5b942; }
 .censor-quack { background: rgba(108,99,255,.72); border: 1px solid #938dff; }
 .analytics-track { background: linear-gradient(180deg, rgba(245,185,66,.08), rgba(245,185,66,.02)); }
 .analytics-baseline { position: absolute; left: 0; right: 0; top: 50%; border-top: 1px dashed rgba(245,185,66,.3); }
+.analytics-line { position: absolute; inset: 2px 0; width: 100%; height: calc(100% - 4px); z-index: 1; pointer-events: none; }
 .timeline-stack .timeline-range { z-index: 1; }
 .timeline-stack .timeline-playhead { z-index: 6; }
 .audio-editor-intro { display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
@@ -1165,6 +1243,9 @@ html, body, #root {
 .censor-toolbar > div { display: flex; flex-direction: column; gap: 3px; }
 .censor-toolbar small { color: var(--text-muted); font-size: 10.5px; }
 .censor-select { min-width: 80px; padding: 3px 5px; font-size: 10px; }
+.audio-selection-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid rgba(46,230,214,.3); border-radius: 8px; background: rgba(46,230,214,.08); font-size: 11px; }
+.preview-action-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; color: var(--text-muted); font-size: 10.5px; line-height: 1.35; }
+.preview-action-row span { flex: 1 1 100%; }
 
 @media (max-width: 900px) {
   .library-layout { grid-template-columns: 1fr; }

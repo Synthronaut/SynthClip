@@ -19,7 +19,7 @@ use nvenc::NvencEncoder;
 use ring_buffer::RingBuffer;
 use std::fs::{self, OpenOptions};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use synthclip_common::{
@@ -29,8 +29,14 @@ use synthclip_common::{
 use telemetry::TelemetryCollector;
 use tracing::{error, info, warn};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+    TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::Threading::GetCurrentProcess;
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowThreadProcessId, GetWindowTextW,
+};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliCodec {
@@ -116,6 +122,69 @@ fn foreground_window_title() -> String {
             String::new()
         }
     }
+}
+
+fn foreground_window_pid() -> Option<u32> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        (pid != 0).then_some(pid)
+    }
+}
+
+fn process_id_by_exe(exe_name: &str) -> Option<u32> {
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let wanted = exe_name.to_ascii_lowercase();
+        let mut found = None;
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|c| *c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let current = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                if current.eq_ignore_ascii_case(&wanted) {
+                    found = Some(entry.th32ProcessID);
+                    break;
+                }
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(snapshot);
+        found
+    }
+}
+
+fn configured_game_pid(config: &SynthClipConfig) -> Option<u32> {
+    if let Some(pid) = config
+        .games
+        .iter()
+        .filter(|g| !g.exe_name.trim().is_empty())
+        .find_map(|g| process_id_by_exe(&g.exe_name))
+    {
+        return Some(pid);
+    }
+    let title = foreground_window_title().to_lowercase();
+    if config
+        .games
+        .iter()
+        .any(|game| !game.name.is_empty() && title.contains(&game.name.to_lowercase()))
+    {
+        return foreground_window_pid();
+    }
+    None
 }
 
 fn poll_cmd_mailbox() -> Vec<String> {
@@ -292,7 +361,16 @@ fn main() -> Result<()> {
     )?;
     let mut telemetry = TelemetryCollector::new();
     let mic_muted_flag = Arc::new(AtomicBool::new(false));
-    let mut audio_mgr = audio::AudioCaptureManager::start(cfg.replay_buffer_seconds, mic_muted_flag.clone());
+    let game_pid = Arc::new(AtomicU32::new(configured_game_pid(&cfg).unwrap_or(0)));
+    let discord_pid = Arc::new(AtomicU32::new(
+        process_id_by_exe("Discord.exe").unwrap_or(0),
+    ));
+    let mut audio_mgr = audio::AudioCaptureManager::start(
+        cfg.replay_buffer_seconds,
+        mic_muted_flag.clone(),
+        game_pid.clone(),
+        discord_pid.clone(),
+    );
 
     chimes::play_start(cfg.chimes_enabled);
 
@@ -408,23 +486,32 @@ fn main() -> Result<()> {
                     let stamp = Utc::now().format("%Y%m%d_%H%M%S");
                     let out_dir = cfg.clips_dir.join(format!("voice_{stamp}"));
                     let _ = fs::create_dir_all(&out_dir);
-                    let d_wav = out_dir.join("_desktop.wav");
+                    let g_wav = out_dir.join("_game.wav");
+                    let d_wav = out_dir.join("_discord.wav");
                     let m_wav = out_dir.join("_mic.wav");
-                    let (hd, hm) = audio_mgr.dump_tracks(&d_wav, &m_wav, (cfg.discord_buffer_minutes * 60) as f64);
-                    if hd || hm {
+                    let (hg, hd, hm) = audio_mgr.dump_tracks(
+                        &g_wav,
+                        &d_wav,
+                        &m_wav,
+                        (cfg.discord_buffer_minutes * 60) as f64,
+                    );
+                    if hg || hd || hm {
                         if let Some(ffmpeg) = synthclip_common::find_ffmpeg() {
                             let mp3 = out_dir.join(format!("voice_{stamp}.mp3"));
                             let mut cmd = std::process::Command::new(ffmpeg);
                             cmd.args(["-y", "-loglevel", "error"]);
-                            if hd && hm {
-                                cmd.arg("-i").arg(&d_wav).arg("-i").arg(&m_wav)
-                                   .args(["-filter_complex", "amix=inputs=2:duration=longest", "-b:a", "128k"]);
-                            } else if hd {
-                                cmd.arg("-i").arg(&d_wav).args(["-b:a", "128k"]);
+                            let mut inputs = 0usize;
+                            if hg { cmd.arg("-i").arg(&g_wav); inputs += 1; }
+                            if hd { cmd.arg("-i").arg(&d_wav); inputs += 1; }
+                            if hm { cmd.arg("-i").arg(&m_wav); inputs += 1; }
+                            if inputs > 1 {
+                                let labels = (0..inputs).map(|i| format!("[{i}:a:0]")).collect::<String>();
+                                cmd.args(["-filter_complex", &format!("{labels}amix=inputs={inputs}:duration=longest"), "-b:a", "128k"]);
                             } else {
-                                cmd.arg("-i").arg(&m_wav).args(["-b:a", "128k"]);
+                                cmd.args(["-b:a", "128k"]);
                             }
                             let _ = cmd.arg(&mp3).status();
+                            let _ = fs::remove_file(&g_wav);
                             let _ = fs::remove_file(&d_wav);
                             let _ = fs::remove_file(&m_wav);
                             last_saved_clip = Some(format!("voice_{stamp}.mp3"));
@@ -526,6 +613,10 @@ fn main() -> Result<()> {
 
         // Write live heartbeat status JSON once per second for the UI.
         if last_status_at.elapsed() >= Duration::from_secs(1) {
+            if let Some(pid) = configured_game_pid(&cfg) {
+                game_pid.store(pid, Ordering::Relaxed);
+            }
+            discord_pid.store(process_id_by_exe("Discord.exe").unwrap_or(0), Ordering::Relaxed);
             let elapsed_s = last_status_at.elapsed().as_secs_f64().max(0.001);
             if stats_frames > 0 {
                 last_fps = stats_frames as f64 / elapsed_s;

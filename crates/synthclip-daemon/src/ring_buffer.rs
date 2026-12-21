@@ -44,6 +44,17 @@ pub struct RingBuffer {
     session_elapsed_s: f64,
 }
 
+fn safe_game_folder(raw: &str) -> String {
+    let cleaned = raw
+        .chars()
+        .map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c })
+        .collect::<String>()
+        .trim()
+        .trim_matches('.')
+        .to_string();
+    if cleaned.is_empty() { "Other Recordings".to_string() } else { cleaned }
+}
+
 impl RingBuffer {
     pub fn new(
         buffer_dir: &Path,
@@ -249,7 +260,8 @@ impl RingBuffer {
         }
 
         let clip_id = format!("clip_{}", Utc::now().format("%Y%m%d_%H%M%S"));
-        let clip_dir = self.clips_dir.join(&clip_id);
+        let game_folder = safe_game_folder(game.as_deref().unwrap_or("Other Recordings"));
+        let clip_dir = self.clips_dir.join(&game_folder).join(&clip_id);
         fs::create_dir_all(&clip_dir)?;
 
         let raw_file = format!("{clip_id}.{}", self.codec.extension());
@@ -272,13 +284,14 @@ impl RingBuffer {
         out_writer.flush()?;
         drop(out_writer);
 
-        // Dump independent desktop/Discord & mic WAV tracks if audio capture is active.
-        let desktop_wav = clip_dir.join("_desktop.wav");
+        // Dump independent Game, Discord, and microphone WAV tracks if audio capture is active.
+        let game_wav = clip_dir.join("_game.wav");
+        let discord_wav = clip_dir.join("_discord.wav");
         let mic_wav = clip_dir.join("_mic.wav");
-        let (has_desktop, has_mic) = if let Some(a) = audio {
-            a.dump_tracks(&desktop_wav, &mic_wav, total_duration)
+        let (has_game, has_discord, has_mic) = if let Some(a) = audio {
+            a.dump_tracks(&game_wav, &discord_wav, &mic_wav, total_duration)
         } else {
-            (false, false)
+            (false, false, false)
         };
 
         let mut tracks = Vec::new();
@@ -294,8 +307,16 @@ impl RingBuffer {
                 .arg(&raw_path);
 
             let mut next_input = 1usize;
-            let desktop_idx = if has_desktop {
-                cmd.arg("-i").arg(&desktop_wav);
+            let game_idx = if has_game {
+                cmd.arg("-i").arg(&game_wav);
+                let i = next_input;
+                next_input += 1;
+                Some(i)
+            } else {
+                None
+            };
+            let discord_idx = if has_discord {
+                cmd.arg("-i").arg(&discord_wav);
                 let i = next_input;
                 next_input += 1;
                 Some(i)
@@ -311,12 +332,20 @@ impl RingBuffer {
             };
 
             cmd.args(["-map", "0:v:0"]);
-            if let Some(i) = desktop_idx {
+            if let Some(i) = game_idx {
                 cmd.args(["-map", &format!("{i}:a:0")]);
                 tracks.push(TrackMeta {
                     index: 0,
-                    label: "Game & Discord".to_string(),
-                    source_process: None,
+                    label: "Game".to_string(),
+                    source_process: Some("Windows application loopback".to_string()),
+                });
+            }
+            if let Some(i) = discord_idx {
+                cmd.args(["-map", &format!("{i}:a:0")]);
+                tracks.push(TrackMeta {
+                    index: tracks.len() as u32,
+                    label: "Discord".to_string(),
+                    source_process: Some("Discord.exe application loopback".to_string()),
                 });
             }
             if let Some(i) = mic_idx {
@@ -329,13 +358,14 @@ impl RingBuffer {
             }
 
             cmd.args(["-c:v", "copy"]);
-            if desktop_idx.is_some() || mic_idx.is_some() {
+            if game_idx.is_some() || discord_idx.is_some() || mic_idx.is_some() {
                 cmd.args(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
             }
             cmd.args(["-movflags", "+faststart"]).arg(&mp4_path);
 
             let status = cmd.status();
-            let _ = fs::remove_file(&desktop_wav);
+            let _ = fs::remove_file(&game_wav);
+            let _ = fs::remove_file(&discord_wav);
             let _ = fs::remove_file(&mic_wav);
 
             if matches!(status, Ok(s) if s.success()) && mp4_path.exists() {
@@ -348,7 +378,8 @@ impl RingBuffer {
                 (raw_file, true)
             }
         } else {
-            let _ = fs::remove_file(&desktop_wav);
+            let _ = fs::remove_file(&game_wav);
+            let _ = fs::remove_file(&discord_wav);
             let _ = fs::remove_file(&mic_wav);
             (raw_file, true)
         };
@@ -479,7 +510,7 @@ impl RingBuffer {
                 .unwrap_or("h264")
                 .to_string();
             let clip_id = format!("recovered_{}", Utc::now().format("%Y%m%d_%H%M%S"));
-            let clip_dir = self.clips_dir.join(&clip_id);
+            let clip_dir = self.clips_dir.join("Crash Recovery").join(&clip_id);
             fs::create_dir_all(&clip_dir)?;
             let raw_name = format!("{clip_id}.{ext}");
             let raw_path = clip_dir.join(&raw_name);

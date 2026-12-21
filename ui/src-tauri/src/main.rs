@@ -241,7 +241,7 @@ fn recover_orphans_direct(config: &SynthClipConfig) -> Result<String, String> {
             .unwrap_or("h264")
             .to_string();
         let clip_id = format!("recovered_{}", Utc::now().format("%Y%m%d_%H%M%S"));
-        let clip_dir = config.clips_dir.join(&clip_id);
+        let clip_dir = config.clips_dir.join("Crash Recovery").join(&clip_id);
         let _ = fs::create_dir_all(&clip_dir);
         let out_name = format!("{clip_id}.{ext}");
         let out_path = clip_dir.join(&out_name);
@@ -297,24 +297,13 @@ fn recover_orphans_direct(config: &SynthClipConfig) -> Result<String, String> {
 fn list_clips() -> Vec<ClipEntry> {
     let config = SynthClipConfig::load_or_default(Some(&default_config_path())).unwrap_or_default();
     let mut entries = Vec::new();
-    let Ok(dirs) = fs::read_dir(&config.clips_dir) else {
-        return entries;
-    };
-    for d in dirs.flatten() {
-        let dir = d.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let Ok(files) = fs::read_dir(&dir) else {
-            continue;
-        };
+    let mut clip_dirs = Vec::new();
+    collect_clip_dirs(&config.clips_dir, 0, &mut clip_dirs);
+    for dir in clip_dirs {
+        let Ok(files) = fs::read_dir(&dir) else { continue; };
         for f in files.flatten() {
             let p = f.path();
-            if p.file_name()
-                .and_then(|x| x.to_str())
-                .map(|x| x.ends_with(".meta.json"))
-                .unwrap_or(false)
-            {
+            if p.file_name().and_then(|x| x.to_str()).map(|x| x.ends_with(".meta.json")).unwrap_or(false) {
                 if let Ok(text) = fs::read_to_string(&p) {
                     if let Ok(mut meta) = serde_json::from_str::<ClipMeta>(&text) {
                         // Backfill the user-facing library identity for clips created before
@@ -350,6 +339,25 @@ fn list_clips() -> Vec<ClipEntry> {
     }
     entries.sort_by(|a, b| b.meta.created_at.cmp(&a.meta.created_at));
     entries
+}
+
+fn collect_clip_dirs(root: &Path, depth: u32, output: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(root) else { return; };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() { continue; }
+        let has_meta = fs::read_dir(&path)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|file| file.path().file_name().and_then(|n| n.to_str()).map(|n| n.ends_with(".meta.json")).unwrap_or(false));
+        if has_meta {
+            output.push(path);
+        } else if depth < 2 {
+            collect_clip_dirs(&path, depth + 1, output);
+        }
+    }
 }
 
 fn normalize_library_folder(raw: &str, fallback: &str) -> String {
@@ -418,6 +426,14 @@ fn open_folder(path: String) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("Failed to open folder: {e}"))?;
     Ok(())
+}
+
+#[tauri::command]
+fn open_game_clips(game: String) -> Result<(), String> {
+    let config = SynthClipConfig::load_or_default(Some(&default_config_path())).unwrap_or_default();
+    let folder = game.trim().replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
+    let path = config.clips_dir.join(if folder.is_empty() { "Other Recordings" } else { folder.as_str() });
+    open_folder(path.to_string_lossy().to_string())
 }
 
 #[tauri::command]
@@ -1387,6 +1403,7 @@ fn main() {
             update_clip_metadata,
             get_clip_telemetry,
             open_folder,
+            open_game_clips,
             open_clip_file,
             delete_clip,
             edit_clip,

@@ -22,8 +22,8 @@ Never claim a UI feature is complete based only on source changes; the built app
 
 ## Current product priorities
 
-- Clips are named with game and capture date/time by default and can be renamed from the Clip Library.
-- Clip Library organization supports logical folders and nested subfolders.
+- Games is the primary clip browser: captured clips are stored under `<clips_dir>\\<game>\\<clip_id>`, while unassociated material appears under Other recordings.
+- Clips are named with game and capture date/time by default and can be renamed directly from the game collection.
 - The editor timeline exposes video, audio, and analytics lanes with per-track visibility.
 - Audio censor ranges support silence, beep, and quack replacements.
-- Game and Discord must eventually be captured as independent application audio sources; the current Windows desktop loopback still combines them and must not be represented as separate tracks until the capture backend supports it.
+- New captures use independent Windows process-loopback lanes for Game and Discord when the target processes are available; legacy clips may retain a mixed audio lane and are labeled accordingly.

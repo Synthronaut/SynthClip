@@ -3,9 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   Activity,
   Bookmark,
-  FolderTree,
   ExternalLink,
-  Film,
   FolderOpen,
   Gamepad2,
   Mic,
@@ -13,7 +11,6 @@ import {
   Play,
   Plus,
   Pencil,
-  RefreshCw,
   Save,
   Scissors,
   Settings,
@@ -29,7 +26,7 @@ import ClipEditor from "./ClipEditor";
 import TelemetryModal, { formatClipTimeRange } from "./TelemetryModal";
 import type { AppOverview, ClipEntry, GameProfile, SynthClipConfig, TelemetrySample } from "./types";
 
-type Tab = "capture" | "clips" | "games" | "settings";
+type Tab = "capture" | "games" | "settings";
 
 function tradeoffText(w: number, h: number, fps: number): string {
   if (w <= 1280 && fps <= 60) return "~0.5–1% GPU · ~55 MB VRAM · ultra-light";
@@ -66,11 +63,10 @@ export default function App() {
   // Telemetry viewer modal
   const [telemetryClip, setTelemetryClip] = useState<ClipEntry | null>(null);
   const [telemetrySamples, setTelemetrySamples] = useState<TelemetrySample[]>([]);
-  const [libraryFolder, setLibraryFolder] = useState("All clips");
-  const [libraryQuery, setLibraryQuery] = useState("");
+  const [selectedGameId, setSelectedGameId] = useState<string | null>(null);
+  // Retained only for compatibility with the unreachable pre-redesign JSX block below.
   const [renamingClip, setRenamingClip] = useState<ClipEntry | null>(null);
   const [renameName, setRenameName] = useState("");
-  const [renameFolder, setRenameFolder] = useState("");
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -186,7 +182,7 @@ export default function App() {
   const openEditor = (clip: ClipEntry, initialTime = 0) => {
     setEditorInitialTime(initialTime);
     setEditingClip(clip);
-    setTab("clips");
+    setTab("games");
   };
 
   const openTelemetry = async (clip: ClipEntry) => {
@@ -205,28 +201,13 @@ export default function App() {
     }
   };
 
-  const libraryFolders = useMemo(() => {
-    const folders = new Set<string>();
-    for (const clip of clips) folders.add(clip.meta.folder || clip.meta.game || "Unsorted");
-    return ["All clips", ...Array.from(folders).sort((a, b) => a.localeCompare(b))];
-  }, [clips]);
-
-  const visibleClips = useMemo(() => {
-    const query = libraryQuery.trim().toLowerCase();
-    return clips.filter((clip) => {
-      const folder = clip.meta.folder || clip.meta.game || "Unsorted";
-      const haystack = `${clip.meta.display_name || ""} ${clip.meta.game || ""} ${clip.meta.id}`.toLowerCase();
-      return (libraryFolder === "All clips" || folder === libraryFolder) && (!query || haystack.includes(query));
-    });
-  }, [clips, libraryFolder, libraryQuery]);
-
   const saveClipMetadata = async () => {
     if (!renamingClip) return;
     try {
       await invoke("update_clip_metadata", {
         clipDir: renamingClip.dir,
         displayName: renameName,
-        folder: renameFolder,
+        folder: renamingClip.meta.game || "Other Recordings",
       });
       setRenamingClip(null);
       await refreshClips();
@@ -235,6 +216,22 @@ export default function App() {
       showToast(String(e));
     }
   };
+
+  const selectedGame = games.find((game) => game.id === selectedGameId) ?? null;
+  const selectedGameClips = useMemo(() => {
+    if (!selectedGame) return [];
+    const target = selectedGame.name.toLowerCase();
+    return clips.filter((clip) => {
+      const capturedFor = (clip.meta.game || "").toLowerCase();
+      return capturedFor === target || capturedFor.includes(target) || target.includes(capturedFor);
+    });
+  }, [clips, selectedGame]);
+  const otherClips = useMemo(
+    () => clips.filter((clip) => !clip.meta.game || clip.meta.game.trim().length === 0),
+    [clips]
+  );
+  const browsingOther = selectedGameId === "__other__";
+  const browserClips = browsingOther ? otherClips : selectedGameClips;
 
   const status = overview?.status;
   const isRunning = Boolean(status?.running);
@@ -252,15 +249,6 @@ export default function App() {
         <nav className="nav">
           <button className={`nav-item ${tab === "capture" ? "active" : ""}`} onClick={() => setTab("capture")}>
             <Activity size={16} /> Capture
-          </button>
-          <button
-            className={`nav-item ${tab === "clips" ? "active" : ""}`}
-            onClick={() => {
-              setTab("clips");
-              refreshClips();
-            }}
-          >
-            <Film size={16} /> Clip Library
           </button>
           <button className={`nav-item ${tab === "games" ? "active" : ""}`} onClick={() => setTab("games")}>
             <Gamepad2 size={16} /> Games
@@ -302,7 +290,7 @@ export default function App() {
               </div>
               <div className="header-actions">
                 {config && (
-                  <button className="btn" onClick={() => invoke("open_folder", { path: config.clips_dir })}>
+                  <button className="btn" onClick={() => invoke("open_folder", { path: config?.clips_dir ?? "D:\\SynthClip\\clips" })}>
                     <FolderOpen size={15} /> Clips Folder
                   </button>
                 )}
@@ -509,7 +497,7 @@ export default function App() {
           </>
         )}
 
-        {tab === "clips" && editingClip && (
+        {tab === "games" && editingClip && (
           <ClipEditor
             clip={editingClip}
             initialTime={editorInitialTime}
@@ -521,123 +509,7 @@ export default function App() {
           />
         )}
 
-        {tab === "clips" && !editingClip && (
-          <>
-            <div className="page-header">
-              <div>
-                <h1>Clip Library</h1>
-                <p>{visibleClips.length} of {clips.length} clip(s) · organized by game and folder</p>
-              </div>
-              <div className="header-actions">
-                <input
-                  className="input library-search"
-                  placeholder="Search clips…"
-                  value={libraryQuery}
-                  onChange={(e) => setLibraryQuery(e.target.value)}
-                />
-                <button className="btn" onClick={refreshClips}>
-                  <RefreshCw size={14} /> Refresh
-                </button>
-                {config && (
-                  <button className="btn" onClick={() => invoke("open_folder", { path: config.clips_dir })}>
-                    <FolderOpen size={14} /> Open Folder
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {clips.length === 0 ? (
-              <div className="card empty-state">
-                No clips saved yet. Start the recorder and press <strong>Save Replay</strong> (or{" "}
-                <strong>Alt + Num 1</strong>) while playing!
-              </div>
-            ) : (
-              <div className="library-layout">
-                <aside className="library-folders">
-                  <div className="library-section-label"><FolderTree size={13} /> Folders</div>
-                  {libraryFolders.map((folder) => (
-                    <button
-                      key={folder}
-                      className={`folder-item ${libraryFolder === folder ? "active" : ""}`}
-                      onClick={() => setLibraryFolder(folder)}
-                    >
-                      <span>{folder}</span>
-                      <small>{folder === "All clips" ? clips.length : clips.filter((c) => (c.meta.folder || c.meta.game || "Unsorted") === folder).length}</small>
-                    </button>
-                  ))}
-                </aside>
-                <div className="clip-list">
-                {visibleClips.map((c) => {
-                  const tr = formatClipTimeRange(c.meta.created_at, c.meta.duration_seconds);
-                  return (
-                  <div key={c.meta.id} className="clip-row">
-                    <div className="clip-info">
-                      <strong>{c.meta.display_name || c.meta.game || c.meta.id}</strong>
-                      <small className="clip-folder"><FolderTree size={11} /> {c.meta.folder || c.meta.game || "Unsorted"}</small>
-                      <small style={{ color: "var(--cyan)", display: "block", marginTop: 2 }}>
-                        {tr.dateLabel} · {tr.rangeLabel}
-                      </small>
-                      <small>
-                        {c.meta.video_file} · {c.meta.width}×{c.meta.height}@{c.meta.fps} ·{" "}
-                        {c.meta.duration_seconds.toFixed(1)}s · {fmtSize(c.meta.total_bytes)}
-                      </small>
-                      <div>
-                        <span className="pill pill-cyan">{c.meta.codec.toUpperCase()}</span>
-                        {c.meta.bookmarks.length > 0 && (
-                          <span className="pill">{c.meta.bookmarks.length} bookmark(s)</span>
-                        )}
-                        {c.auto_tags.length > 0 && (
-                          <span className="pill pill-amber">{c.auto_tags.length} alert(s)</span>
-                        )}
-                        {c.peak_vram_mb > 0 && (
-                          <span className="pill">Peak VRAM {(c.peak_vram_mb / 1024).toFixed(1)} GB</span>
-                        )}
-                      </div>
-                    </div>
-                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
-                      <button className="btn btn-sm btn-primary" onClick={() => invoke("open_clip_file", { path: c.video_path })}>
-                        <Play size={13} /> Play
-                      </button>
-                      <button className="btn btn-sm" onClick={() => openEditor(c)}>
-                        <Scissors size={13} /> Edit
-                      </button>
-                      <button className="btn btn-sm" onClick={() => {
-                        setRenamingClip(c);
-                        setRenameName(c.meta.display_name || c.meta.game || c.meta.id);
-                        setRenameFolder(c.meta.folder || c.meta.game || "Unsorted");
-                      }}>
-                        <Pencil size={13} /> Rename
-                      </button>
-                      {c.meta.telemetry_file && (
-                        <button className="btn btn-sm" onClick={() => openTelemetry(c)}>
-                          <Activity size={13} /> Stats
-                        </button>
-                      )}
-                      <button className="btn btn-sm" onClick={() => invoke("open_folder", { path: c.dir })}>
-                        <FolderOpen size={13} />
-                      </button>
-                      <button
-                        className="btn btn-sm btn-danger"
-                        onClick={async () => {
-                          await invoke("delete_clip", { clipDir: c.dir });
-                          showToast("Deleted clip");
-                          refreshClips();
-                        }}
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
-                  </div>
-                  );
-                })}
-                {visibleClips.length === 0 && <div className="card empty-state">No clips match this folder or search.</div>}
-              </div>
-              </div>
-            )}
-          </>
-        )}
-
-        {tab === "games" && (
+        {tab === "games" && !editingClip && (
           <>
             <div className="page-header">
               <div>
@@ -658,7 +530,14 @@ export default function App() {
             ) : (
               <div className="games-grid">
                 {games.map((g) => (
-                  <div key={g.id} className="game-card">
+                  <div
+                    key={g.id}
+                    className={`game-card ${selectedGameId === g.id ? "selected" : ""}`}
+                    onClick={() => setSelectedGameId(g.id)}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") setSelectedGameId(g.id); }}
+                  >
                     <div className="game-cover" style={{ background: "#11151f" }}>
                       {g.cover_url && (
                         <img
@@ -693,6 +572,7 @@ export default function App() {
                           className="toggle"
                           title={g.record_enabled ? "Auto-recording enabled" : "Auto-recording off"}
                           checked={g.record_enabled}
+                          onClick={(e) => e.stopPropagation()}
                           onChange={() => toggleGame(g.id)}
                         />
                       </div>
@@ -701,6 +581,53 @@ export default function App() {
                 ))}
               </div>
             )}
+
+            {(selectedGame || browsingOther) && (
+              <section className="game-clips-panel">
+                <div className="game-clips-header">
+                  <div>
+                    <h2>{selectedGame?.name || "Other recordings"}</h2>
+                    <p>{browserClips.length} clip{browserClips.length === 1 ? "" : "s"} in this collection</p>
+                  </div>
+                  <button className="btn btn-sm" onClick={() => selectedGame ? invoke("open_game_clips", { game: selectedGame.name }) : invoke("open_folder", { path: config?.clips_dir ?? "D:\\SynthClip\\clips" })}>
+                    <FolderOpen size={13} /> Open recordings folder
+                  </button>
+                </div>
+                {browserClips.length === 0 ? (
+                  <div className="empty-state compact-empty">No recordings in this collection yet.</div>
+                ) : (
+                  <div className="game-clip-list">
+                    {browserClips.map((c) => {
+                      const tr = formatClipTimeRange(c.meta.created_at, c.meta.duration_seconds);
+                      return (
+                        <div key={c.meta.id} className="game-clip-row">
+                          <div>
+                            <strong>{c.meta.display_name || c.meta.game || c.meta.id}</strong>
+                            <small>{tr.dateLabel} · {tr.rangeLabel} · {c.meta.duration_seconds.toFixed(1)}s</small>
+                          </div>
+                          <div className="game-clip-actions">
+                            <button className="btn btn-sm btn-primary" onClick={() => invoke("open_clip_file", { path: c.video_path })}><Play size={12} /> Play</button>
+                            <button className="btn btn-sm" onClick={() => openEditor(c)}><Scissors size={12} /> Edit</button>
+                            <button className="btn btn-sm" onClick={() => { setRenamingClip(c); setRenameName(c.meta.display_name || c.meta.game || c.meta.id); }}><Pencil size={12} /> Rename</button>
+                            <button className="btn btn-sm btn-danger" onClick={async () => { await invoke("delete_clip", { clipDir: c.dir }); showToast("Deleted clip"); refreshClips(); }}><Trash2 size={12} /></button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            )}
+
+            <section className={`game-clips-panel other-recordings-panel ${browsingOther ? "selected" : ""}`} onClick={() => setSelectedGameId("__other__")}>
+              <div className="game-clips-header">
+                <div>
+                  <h2>Other recordings</h2>
+                  <p>Clips that are not associated with a detected game</p>
+                </div>
+              </div>
+              {otherClips.length === 0 ? <div className="other-recordings-empty">No unassociated recordings.</div> : <div className="other-recordings-empty">{otherClips.length} unassociated recording(s) available.</div>}
+            </section>
           </>
         )}
 
@@ -895,11 +822,6 @@ export default function App() {
               <label>Clip name</label>
               <input className="input" value={renameName} onChange={(e) => setRenameName(e.target.value)} autoFocus />
               <small className="field-help">Use a human name for the clip; the original file stays untouched.</small>
-            </div>
-            <div className="field">
-              <label>Folder / subfolder</label>
-              <input className="input" placeholder="Game / Highlights" value={renameFolder} onChange={(e) => setRenameFolder(e.target.value)} />
-              <small className="field-help">Use `/` to create nested library folders.</small>
             </div>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
               <button className="btn" onClick={() => setRenamingClip(null)}>Cancel</button>

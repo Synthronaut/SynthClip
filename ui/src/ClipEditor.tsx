@@ -19,7 +19,7 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import type { ClipEntry } from "./types";
+import type { ClipEntry, TelemetrySample } from "./types";
 import { formatClipTimeRange } from "./TelemetryModal";
 
 type EditorTab = "trim" | "effects" | "text" | "audio";
@@ -98,7 +98,7 @@ export default function ClipEditor({
     () =>
       (clip.meta.tracks && clip.meta.tracks.length > 0
         ? clip.meta.tracks
-        : [{ index: 0, label: "Game & System Audio", source_process: null }]
+        : [{ index: 0, label: "Legacy mixed audio (Game + Discord)", source_process: null }]
       ).map((t) => ({
         index: t.index,
         label: t.label,
@@ -115,12 +115,74 @@ export default function ClipEditor({
   const [musicPath, setMusicPath] = useState("");
   const [musicVolume, setMusicVolume] = useState(0.5);
   const [censorMode, setCensorMode] = useState<"silence" | "beep" | "quack">("silence");
+  const [selectedTrackIndex, setSelectedTrackIndex] = useState<number | null>(initialTracks[0]?.index ?? null);
+  const [audioSelection, setAudioSelection] = useState<{ start: number; end: number } | null>(null);
+  const [selectingTrackIndex, setSelectingTrackIndex] = useState<number | null>(null);
+  const audioSelectionStart = useRef(0);
+  const [telemetrySamples, setTelemetrySamples] = useState<TelemetrySample[]>([]);
 
   const selectedDuration = Math.max(0.1, trimEnd - trimStart);
   const exportedDuration = selectedDuration / speed;
 
   const laneIsVisible = (key: string) => visibleLanes[key] !== false;
   const toggleLane = (key: string) => setVisibleLanes((prev) => ({ ...prev, [key]: !laneIsVisible(key) }));
+
+  useEffect(() => {
+    if (!clip.meta.telemetry_file) {
+      setTelemetrySamples([]);
+      return;
+    }
+    invoke<TelemetrySample[]>("get_clip_telemetry", {
+      clipDir: clip.dir,
+      telemetryFile: clip.meta.telemetry_file,
+    }).then(setTelemetrySamples).catch(() => setTelemetrySamples([]));
+  }, [clip.dir, clip.meta.telemetry_file]);
+
+  const timeFromAudioLane = (trackIndex: number, clientX: number) => {
+    const lane = document.querySelector(`[data-audio-index="${trackIndex}"]`) as HTMLElement | null;
+    if (!lane) return 0;
+    const rect = lane.getBoundingClientRect();
+    return Math.max(0, Math.min(duration, ((clientX - rect.left) / rect.width) * duration));
+  };
+
+  useEffect(() => {
+    if (selectingTrackIndex === null) return;
+    const onMove = (e: MouseEvent) => {
+      const t = timeFromAudioLane(selectingTrackIndex, e.clientX);
+      setAudioSelection({ start: Math.min(audioSelectionStart.current, t), end: Math.max(audioSelectionStart.current, t) });
+    };
+    const onUp = () => setSelectingTrackIndex(null);
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [selectingTrackIndex, duration]);
+
+  const addCensorRange = (trackIndex: number, mode = censorMode) => {
+    const selected = trackIndex === selectedTrackIndex && audioSelection && audioSelection.end - audioSelection.start > 0.15
+      ? audioSelection
+      : { start: Math.max(trimStart, Math.round(currentTime * 10) / 10), end: Math.min(trimEnd, Math.max(trimStart, Math.round(currentTime * 10) / 10) + 5) };
+    setTrackMixer((prev) => prev.map((t) => t.index === trackIndex
+      ? { ...t, mute_ranges: [...t.mute_ranges, { ...selected, replacement: mode }] }
+      : t));
+    setSelectedTrackIndex(trackIndex);
+    setAudioSelection(null);
+    showToast(`${mode === "silence" ? "Silenced" : `Added ${mode}`} ${fmtTime(selected.end - selected.start)} on ${trackMixer.find((t) => t.index === trackIndex)?.label || "track"}`);
+  };
+
+  const telemetryPoints = useMemo(() => {
+    if (telemetrySamples.length < 2) return "";
+    const values = telemetrySamples.map((s) => s.frame_time_ms);
+    const min = Math.min(...values);
+    const max = Math.max(...values, min + 1);
+    return telemetrySamples.map((sample, index) => {
+      const x = (Math.max(0, Math.min(duration, sample.offset_seconds)) / duration) * 100;
+      const y = 92 - ((sample.frame_time_ms - min) / (max - min)) * 78;
+      return `${x.toFixed(2)},${y.toFixed(2)}`;
+    }).join(" ");
+  }, [duration, telemetrySamples]);
 
   // Keep video playback speed synced live
   useEffect(() => {
@@ -545,8 +607,11 @@ export default function ClipEditor({
                   opacity: comparePosition <= 0 ? 0 : 1,
                 }}
               />
-              <div className="preview-compare-label original">Original</div>
-              <div className="preview-compare-label edited">Edited</div>
+              <div className="preview-compare-divider" style={{ left: `${comparePosition}%` }}>
+                <span className="preview-compare-grip">↔</span>
+              </div>
+              <div className="preview-compare-label original">Source</div>
+              <div className="preview-compare-label edited">Look preview</div>
               <input
                 className="preview-compare-slider"
                 type="range"
@@ -663,15 +728,29 @@ export default function ClipEditor({
               {trackMixer.map((trk) => {
                 const key = `audio-${trk.index}`;
                 return (
-                  <div key={key} className={`timeline-lane lane-audio ${laneIsVisible(key) ? "" : "lane-hidden"}`}>
+                  <div key={key} className={`timeline-lane lane-audio ${selectedTrackIndex === trk.index ? "lane-selected" : ""} ${laneIsVisible(key) ? "" : "lane-hidden"}`}>
                     <button className="lane-label" onClick={(e) => { e.stopPropagation(); toggleLane(key); }}>
                       {laneIsVisible(key) ? <Eye size={12} /> : <EyeOff size={12} />} {trk.label.toUpperCase()}
                     </button>
-                    <div className="lane-track audio-track">
+                    <div
+                      className="lane-track audio-track"
+                      data-audio-index={trk.index}
+                      onMouseDown={(e) => {
+                        e.stopPropagation();
+                        setSelectedTrackIndex(trk.index);
+                        const t = timeFromAudioLane(trk.index, e.clientX);
+                        audioSelectionStart.current = t;
+                        setAudioSelection({ start: t, end: t });
+                        setSelectingTrackIndex(trk.index);
+                      }}
+                    >
                       <div className="audio-waveform" />
                       {trk.mute_ranges.map((rng, ri) => (
                         <div key={ri} className={`audio-censor-range censor-${rng.replacement || "silence"}`} style={{ left: `${(rng.start / duration) * 100}%`, width: `${Math.max(0.4, ((rng.end - rng.start) / duration) * 100)}%` }} title={`${rng.replacement || "silence"} ${fmtTime(rng.start)}–${fmtTime(rng.end)}`} />
                       ))}
+                      {audioSelection && selectedTrackIndex === trk.index && (
+                        <div className="audio-selection" style={{ left: `${(audioSelection.start / duration) * 100}%`, width: `${Math.max(0.4, ((audioSelection.end - audioSelection.start) / duration) * 100)}%` }} />
+                      )}
                       <div className="timeline-playhead" style={{ left: `${headPct}%` }} />
                     </div>
                   </div>
@@ -683,6 +762,11 @@ export default function ClipEditor({
                   {laneIsVisible("analytics") ? <Eye size={12} /> : <EyeOff size={12} />} GPU / ANALYTICS
                 </button>
                 <div className="lane-track analytics-track">
+                  {telemetryPoints && (
+                    <svg className="analytics-line" viewBox="0 0 100 100" preserveAspectRatio="none" aria-label="Frame time telemetry">
+                      <polyline points={telemetryPoints} fill="none" stroke="var(--amber)" strokeWidth="1.8" vectorEffect="non-scaling-stroke" />
+                    </svg>
+                  )}
                   {clip.auto_tags.map((t, i) => (
                     <div key={`t-${i}`} className="timeline-marker marker-spike" style={{ left: `${(t.offset_seconds / duration) * 100}%` }} title={`Alert @ ${fmtTime(t.offset_seconds)}: ${t.note}`} onClick={(e) => { e.stopPropagation(); seekTo(t.offset_seconds); }} />
                   ))}
@@ -812,13 +896,18 @@ export default function ClipEditor({
                     onClick={handleAutoLowLight}
                   >
                     <Sparkles size={13} />{" "}
-                    {analyzingLight ? "Analyzing brightness..." : "Auto Low-Light Boost"}
+                    {analyzingLight ? "Analyzing brightness..." : "Analyze & preview low-light"}
                   </button>
                   {lightNote && (
                     <small style={{ color: "var(--cyan)", fontSize: 11, lineHeight: 1.35 }}>
                       {lightNote}
                     </small>
                   )}
+                  <div className="preview-action-row">
+                    <span>Drag the Source / Look Preview divider on the video.</span>
+                    <button className="btn btn-sm" onClick={() => setComparePosition(100)}>Show full look</button>
+                    <button className="btn btn-sm" onClick={() => setComparePosition(50)}>Split view</button>
+                  </div>
                 </div>
                 <div className="field">
                   <label>Color &amp; Low-Light Presets</label>
@@ -979,9 +1068,9 @@ export default function ClipEditor({
                   <strong>Timeline audio lanes</strong>
                   <span>{trackMixer.length} captured track{trackMixer.length === 1 ? "" : "s"} · click the eye buttons to focus your edit</span>
                 </div>
-                {trackMixer.some((t) => t.label.toLowerCase().includes("game") && t.label.toLowerCase().includes("discord")) && (
+                {trackMixer.some((t) => t.label.toLowerCase().includes("legacy") || (t.label.toLowerCase().includes("game") && t.label.toLowerCase().includes("discord"))) && (
                   <div className="editor-callout editor-callout-warn">
-                    Game and Discord are currently captured together by Windows loopback. The lane is editable independently from the microphone, but true per-app separation requires the application-loopback capture milestone.
+                    This clip was created before application-loopback separation and contains one legacy Game + Discord mix. New captures use independent Game and Discord process-loopback lanes when those processes are available.
                   </div>
                 )}
                 <div className="censor-toolbar">
@@ -995,6 +1084,14 @@ export default function ClipEditor({
                     <option value="quack">Quack</option>
                   </select>
                 </div>
+                {audioSelection && selectedTrackIndex !== null && audioSelection.end - audioSelection.start > 0.15 && (
+                  <div className="audio-selection-toolbar">
+                    <span>Selected <strong>{fmtTime(audioSelection.start)}–{fmtTime(audioSelection.end)}</strong> on {trackMixer.find((t) => t.index === selectedTrackIndex)?.label || "track"}</span>
+                    <button className="btn btn-sm btn-primary" onClick={() => addCensorRange(selectedTrackIndex)}>
+                      Apply {censorMode === "silence" ? "silence" : censorMode}
+                    </button>
+                  </div>
+                )}
                 {trackMixer.map((trk, ti) => (
                   <div
                     key={trk.index}
@@ -1009,7 +1106,7 @@ export default function ClipEditor({
                     }}
                   >
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                      <strong style={{ fontSize: 12.5 }}>
+                      <strong style={{ fontSize: 12.5, cursor: "pointer" }} onClick={() => setSelectedTrackIndex(trk.index)}>
                         Track {trk.index + 1}: {trk.label}
                       </strong>
                       <input
@@ -1122,19 +1219,9 @@ export default function ClipEditor({
                     <button
                       className="btn btn-sm"
                       style={{ alignSelf: "flex-start", fontSize: 11, padding: "4px 8px" }}
-                      onClick={() => {
-                        const s = Math.max(trimStart, Math.round(currentTime * 10) / 10);
-                        const e = Math.min(trimEnd, s + 5);
-                        setTrackMixer((prev) =>
-                          prev.map((t, idx) =>
-                            idx === ti
-                              ? { ...t, mute_ranges: [...t.mute_ranges, { start: s, end: e, replacement: censorMode }] }
-                              : t
-                          )
-                        );
-                      }}
+                      onClick={() => addCensorRange(trk.index)}
                     >
-                      + Mute 5s at playhead
+                      + Add {censorMode === "silence" ? "silence" : censorMode} range
                     </button>
                   </div>
                 ))}
