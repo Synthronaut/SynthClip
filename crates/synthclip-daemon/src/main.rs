@@ -809,8 +809,11 @@ fn run_daemon() -> Result<()> {
     drop(encoder);
     drop(capture);
 
+    // Normal shutdown ends the rolling capture window. Remove its finalized
+    // segments so the next launch does not mistake a clean stop for a crash.
+    ring.cleanup_active();
+
     if killed_by_hotkey {
-        ring.cleanup_active();
         chimes::play_kill(cfg.chimes_enabled);
     }
 

@@ -362,32 +362,6 @@ export default function App() {
               </div>
             )}
 
-            {status && status.orphaned_segments > 0 && (
-              <div className="banner banner-warn">
-                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                  <AlertTriangle size={18} />
-                  <span>
-                    Found <strong>{status.orphaned_segments}</strong> orphaned buffer segment(s)
-                    from a previous session.
-                  </span>
-                </div>
-                <div style={{ display: "flex", gap: 8 }}>
-                  <button
-                    className="btn btn-sm btn-primary"
-                    onClick={() => handleCmd("recover_orphans", "Recovering clip...")}
-                  >
-                    Save Recovered Clip
-                  </button>
-                  <button
-                    className="btn btn-sm"
-                    onClick={() => handleCmd("discard_orphans", "Discarded orphaned chunks")}
-                  >
-                    Discard
-                  </button>
-                </div>
-              </div>
-            )}
-
             <div className="metrics-grid">
               <div className="metric">
                 <div className="metric-label">Encode Rate</div>
