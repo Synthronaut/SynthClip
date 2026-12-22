@@ -355,6 +355,13 @@ export default function App() {
               </div>
             </div>
 
+            {status?.last_error && (
+              <div className="banner banner-warn">
+                <AlertTriangle size={18} />
+                <span>{status.last_error}</span>
+              </div>
+            )}
+
             {status && status.orphaned_segments > 0 && (
               <div className="banner banner-warn">
                 <div style={{ display: "flex", alignItems: "center", gap: 10 }}>

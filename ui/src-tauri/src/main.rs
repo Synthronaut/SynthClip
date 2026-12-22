@@ -14,6 +14,26 @@ use synthclip_common::{
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+fn daemon_status_is_live(status: &DaemonStatus) -> bool {
+    if !status.running || status.pid == 0 {
+        return false;
+    }
+    let Ok(updated_at) = chrono::DateTime::parse_from_rfc3339(&status.updated_at) else {
+        return false;
+    };
+    let age = Utc::now().signed_duration_since(updated_at.with_timezone(&Utc));
+    age >= chrono::Duration::seconds(-5) && age <= chrono::Duration::seconds(5)
+}
+
+fn is_nonempty_video_segment(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext == "h264" || ext == "hevc")
+        && fs::metadata(path)
+            .map(|metadata| metadata.len() > 0)
+            .unwrap_or(false)
+}
+
 #[derive(Serialize)]
 struct ClipEntry {
     dir: String,
@@ -55,13 +75,7 @@ fn count_orphaned_segments(buffer_dir: &Path) -> usize {
             if let Ok(files) = fs::read_dir(batch.path()) {
                 count += files
                     .flatten()
-                    .filter(|f| {
-                        f.path()
-                            .extension()
-                            .and_then(|x| x.to_str())
-                            .map(|x| x == "h264" || x == "hevc")
-                            .unwrap_or(false)
-                    })
+                    .filter(|file| is_nonempty_video_segment(&file.path()))
                     .count();
             }
         }
@@ -142,6 +156,15 @@ fn get_overview() -> AppOverview {
         resolution: format!("{}x{}@{}", config.width, config.height, config.fps),
         ..Default::default()
     });
+    if status.running && !daemon_status_is_live(&status) {
+        status.running = false;
+        status.state = "stopped".to_string();
+        status.manual_recording = false;
+        status.privacy_shield_active = false;
+        status.last_error = Some(
+            "Recorder heartbeat expired; the capture daemon stopped unexpectedly.".to_string(),
+        );
+    }
     // Always reflect real on-disk orphan count so Discard immediately clears the banner!
     status.orphaned_segments = live_orphans;
     // Always populate real GPU VRAM / Temp / Util even when recorder is stopped.
@@ -171,7 +194,7 @@ fn save_config(config: SynthClipConfig) -> Result<String, String> {
 #[tauri::command]
 fn start_daemon() -> Result<String, String> {
     if let Some(st) = read_daemon_status() {
-        if st.running {
+        if daemon_status_is_live(&st) {
             return Ok("Daemon is already running".to_string());
         }
     }
@@ -187,7 +210,9 @@ fn start_daemon() -> Result<String, String> {
 #[tauri::command]
 fn send_command(cmd: String) -> Result<String, String> {
     let config = SynthClipConfig::load_or_default(Some(&default_config_path())).unwrap_or_default();
-    let daemon_running = read_daemon_status().map(|s| s.running).unwrap_or(false);
+    let daemon_running = read_daemon_status()
+        .map(|status| daemon_status_is_live(&status))
+        .unwrap_or(false);
 
     // Handle discard/recover directly on disk when daemon is stopped so buttons always work!
     if cmd == "discard_orphans" {
@@ -223,12 +248,7 @@ fn recover_orphans_direct(config: &SynthClipConfig) -> Result<String, String> {
             .flatten()
             .flatten()
             .map(|e| e.path())
-            .filter(|p| {
-                p.extension()
-                    .and_then(|x| x.to_str())
-                    .map(|x| x == "h264" || x == "hevc")
-                    .unwrap_or(false)
-            })
+            .filter(|path| is_nonempty_video_segment(path))
             .collect();
         segs.sort();
         if segs.is_empty() {

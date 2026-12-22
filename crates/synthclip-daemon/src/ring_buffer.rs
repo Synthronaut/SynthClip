@@ -86,13 +86,7 @@ impl RingBuffer {
         // can choose Save or Discard inside SynthClip UI instead of losing them.
         let existing: Vec<_> = fs::read_dir(&active_dir)?
             .filter_map(|e| e.ok())
-            .filter(|e| {
-                e.path()
-                    .extension()
-                    .and_then(|x| x.to_str())
-                    .map(|x| x == "h264" || x == "hevc")
-                    .unwrap_or(false)
-            })
+            .filter(|e| is_valid_segment(&e.path()))
             .collect();
         if !existing.is_empty() {
             let stamp = Utc::now().format("%Y%m%d_%H%M%S");
@@ -680,16 +674,21 @@ fn count_orphaned_segments(orphan_dir: &Path) -> usize {
             if let Ok(files) = fs::read_dir(batch.path()) {
                 count += files
                     .flatten()
-                    .filter(|f| {
-                        f.path()
-                            .extension()
-                            .and_then(|x| x.to_str())
-                            .map(|x| x == "h264" || x == "hevc")
-                            .unwrap_or(false)
-                    })
+                    .filter(|f| is_valid_segment(&f.path()))
                     .count();
             }
         }
     }
     count
+}
+
+fn is_valid_segment(path: &Path) -> bool {
+    let is_video = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext == "h264" || ext == "hevc");
+    is_video
+        && fs::metadata(path)
+            .map(|metadata| metadata.len() > 0)
+            .unwrap_or(false)
 }

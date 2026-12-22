@@ -247,8 +247,31 @@ fn init_logging() {
     }
 }
 
-fn main() -> Result<()> {
+fn write_failed_status(error_message: String) {
+    write_status(&DaemonStatus {
+        running: false,
+        state: "error".to_string(),
+        updated_at: Utc::now().to_rfc3339(),
+        last_error: Some(error_message),
+        ..Default::default()
+    });
+}
+
+fn main() {
     init_logging();
+    std::panic::set_hook(Box::new(|panic| {
+        let error_message = panic.to_string();
+        error!("Fatal daemon panic: {error_message}");
+        write_failed_status(error_message);
+    }));
+    if let Err(error) = run_daemon() {
+        let error_message = format!("{error:#}");
+        error!("Daemon exited with an error: {error_message}");
+        write_failed_status(error_message);
+    }
+}
+
+fn run_daemon() -> Result<()> {
     let cli = Cli::parse();
 
     if cli.dump_default_config {
@@ -398,6 +421,9 @@ fn main() -> Result<()> {
     let mut last_saved_clip: Option<String> = None;
     let mut last_error: Option<String> = None;
     let mut last_tray_state = tray::TrayState::Recording;
+    let mut first_capture_attempt_logged = false;
+    let mut first_capture_frame_logged = false;
+    let mut first_encode_logged = false;
 
     let mut pending_events: Vec<HotkeyEvent> = Vec::new();
 
@@ -652,6 +678,10 @@ fn main() -> Result<()> {
                 || fg_title.contains("Settings"));
 
         if !privacy_paused {
+            if !first_capture_attempt_logged {
+                info!("First DXGI capture attempt started");
+                first_capture_attempt_logged = true;
+            }
             let ready = match capture.capture_to_nv12(0) {
                 Ok(r) => r,
                 Err(e) => {
@@ -665,12 +695,20 @@ fn main() -> Result<()> {
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
+            if !first_capture_frame_logged {
+                info!("First DXGI frame is ready in the NV12 texture");
+                first_capture_frame_logged = true;
+            }
         }
 
         let force_idr = ring.needs_new_segment();
         let enc_t0 = Instant::now();
         match encoder.encode_frame(force_idr) {
             Ok(pkt) => {
+                if !first_encode_logged {
+                    info!("First NVENC packet returned ({} bytes)", pkt.bytes.len());
+                    first_encode_logged = true;
+                }
                 let enc_us = enc_t0.elapsed().as_micros() as u64;
                 last_frame_time_ms = (enc_us as f32) / 1000.0;
                 if let Err(e) = ring.write_packet(&pkt.bytes, pkt.is_idr) {

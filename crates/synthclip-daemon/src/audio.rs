@@ -12,10 +12,12 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::mem::{size_of, ManuallyDrop};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tracing::{info, warn};
+use windows::core::{implement, Interface, Ref};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
@@ -29,6 +31,7 @@ use windows::Win32::System::Variant::VT_BLOB;
 const TARGET_RATE: u32 = 48_000;
 const TARGET_CHANNELS: u16 = 2;
 const BYTES_PER_FRAME: usize = 4; // 16-bit stereo (2 channels * 2 bytes)
+const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 
 pub struct PcmRing {
     directory: PathBuf,
@@ -347,7 +350,6 @@ impl AudioCaptureManager {
                     .expect("spawn mic audio thread"),
             );
         }
-
         Ok(Self {
             game_ring,
             discord_ring,
@@ -476,13 +478,6 @@ fn convert_to_s16_stereo(
 /// independent streams instead of one mixed desktop stream.
 fn open_process_loopback_client(process_id: u32) -> Result<IAudioClient> {
     unsafe {
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                .context("CoCreateInstance(MMDeviceEnumerator)")?;
-        let device = enumerator
-            .GetDefaultAudioEndpoint(eRender, eConsole)
-            .context("GetDefaultAudioEndpoint")?;
-
         let activation = AUDIOCLIENT_ACTIVATION_PARAMS {
             ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
             Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
@@ -509,9 +504,49 @@ fn open_process_loopback_client(process_id: u32) -> Result<IAudioClient> {
                 },
             }),
         };
-        device
-            .Activate::<IAudioClient>(CLSCTX_ALL, Some(&prop as *const _))
-            .context("IMMDevice::Activate(process loopback)")
+        let prop = ManuallyDrop::new(prop);
+        let (completed_tx, completed_rx) = mpsc::channel();
+        let handler: IActivateAudioInterfaceCompletionHandler =
+            ProcessLoopbackActivation { completed_tx }.into();
+        let operation = ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IAudioClient::IID,
+            Some(&*prop as *const _),
+            &handler,
+        )
+        .context("ActivateAudioInterfaceAsync(process loopback)")?;
+
+        completed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .context("process loopback activation timed out")?;
+
+        let mut activation_result = windows::core::HRESULT(0);
+        let mut activated_interface = None;
+        operation
+            .GetActivateResult(&mut activation_result, &mut activated_interface)
+            .context("IActivateAudioInterfaceAsyncOperation::GetActivateResult")?;
+        activation_result
+            .ok()
+            .context("process loopback activation failed")?;
+        activated_interface
+            .ok_or_else(|| anyhow::anyhow!("process loopback returned no audio interface"))?
+            .cast::<IAudioClient>()
+            .context("process loopback interface is not IAudioClient")
+    }
+}
+
+#[implement(IActivateAudioInterfaceCompletionHandler)]
+struct ProcessLoopbackActivation {
+    completed_tx: mpsc::Sender<()>,
+}
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for ProcessLoopbackActivation_Impl {
+    fn ActivateCompleted(
+        &self,
+        _operation: Ref<'_, IActivateAudioInterfaceAsyncOperation>,
+    ) -> windows::core::Result<()> {
+        let _ = self.completed_tx.send(());
+        Ok(())
     }
 }
 
@@ -523,12 +558,21 @@ fn process_capture_loop(
     session: Arc<Mutex<Option<SessionAudioCapture>>>,
     track_index: usize,
 ) {
+    unsafe {
+        let result = CoInitializeEx(None, COINIT_MULTITHREADED);
+        if result.is_err() {
+            warn!("WASAPI {label} COM initialization failed: {result}");
+            return;
+        }
+    }
+    info!("WASAPI {label} process capture thread initialized");
     while running.load(Ordering::Relaxed) {
         let pid = pid_ref.load(Ordering::Relaxed);
         if pid == 0 {
             thread::sleep(Duration::from_millis(250));
             continue;
         }
+        info!("WASAPI {label} opening process loopback for pid={pid}");
         match open_process_loopback_client(pid).and_then(|client| {
             capture_client_loop(
                 client,
@@ -542,10 +586,11 @@ fn process_capture_loop(
             )
         }) {
             Ok(()) => {}
-            Err(e) => warn!("WASAPI {label} process loopback stopped: {e}"),
+            Err(e) => warn!("WASAPI {label} process loopback stopped: {e:#}"),
         }
         thread::sleep(Duration::from_millis(100));
     }
+    unsafe { CoUninitialize() };
 }
 
 fn capture_client_loop(
@@ -559,27 +604,34 @@ fn capture_client_loop(
     track_index: usize,
 ) -> Result<()> {
     unsafe {
-        let pwfx = client
-            .GetMixFormat()
-            .context("IAudioClient::GetMixFormat")?;
-        let fmt = *pwfx;
+        // The process-loopback virtual endpoint does not implement GetMixFormat.
+        // Microsoft’s application-loopback sample initializes it as 48 kHz float stereo.
+        let fmt = WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
+            nChannels: TARGET_CHANNELS,
+            nSamplesPerSec: TARGET_RATE,
+            nAvgBytesPerSec: TARGET_RATE * TARGET_CHANNELS as u32 * 4,
+            nBlockAlign: TARGET_CHANNELS * 4,
+            wBitsPerSample: 32,
+            cbSize: 0,
+        };
         let channels = fmt.nChannels as usize;
         let bits = fmt.wBitsPerSample;
-        let is_float = fmt.wFormatTag == 3 || (fmt.wFormatTag == 0xFFFE && bits == 32);
+        let is_float = true;
         client
             .Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_LOOPBACK,
                 1_000_000,
                 0,
-                pwfx,
+                &fmt,
                 None,
             )
             .context("IAudioClient::Initialize(process loopback)")?;
+        info!("WASAPI {label} process loopback client initialized");
         let capture_client: IAudioCaptureClient = client
             .GetService()
             .context("GetService(IAudioCaptureClient)")?;
-        CoTaskMemFree(Some(pwfx as *const _));
         client
             .Start()
             .context("IAudioClient::Start(process loopback)")?;
@@ -608,7 +660,7 @@ fn capture_client_loop(
                             scratch.clear();
                             scratch.resize(n * BYTES_PER_FRAME, 0);
                         } else {
-                            let byte_count = n * channels * (bits / 8) as usize;
+                            let byte_count = n * fmt.nBlockAlign as usize;
                             let raw = std::slice::from_raw_parts(data_ptr, byte_count);
                             convert_to_s16_stereo(
                                 raw,
