@@ -580,28 +580,28 @@ fn analyze_clip_brightness(clip_dir: String, video_file: String) -> Result<LowLi
         (
             true,
             format!("Very dark scene detected (avg brightness {:.0}/255) — Ultra Dark Rescue applied", avg_luma),
-            1.85,
-            0.09,
-            1.22,
-            1.08,
+            1.28,
+            0.04,
+            1.05,
+            1.0,
         )
     } else if avg_luma < 85.0 {
         (
             true,
             format!("Low-light scene detected (avg brightness {:.0}/255) — Night Boost applied", avg_luma),
-            1.45,
-            0.05,
-            1.16,
-            1.08,
+            1.15,
+            0.025,
+            1.04,
+            1.02,
         )
     } else if avg_luma < 118.0 {
         (
             false,
             format!("Slightly dim scene (avg brightness {:.0}/255) — gentle lift applied", avg_luma),
-            1.18,
-            0.02,
-            1.10,
-            1.06,
+            1.08,
+            0.01,
+            1.02,
+            1.02,
         )
     } else {
         (
@@ -609,8 +609,8 @@ fn analyze_clip_brightness(clip_dir: String, video_file: String) -> Result<LowLi
             format!("Scene is well-lit (avg brightness {:.0}/255) — no heavy boost needed", avg_luma),
             1.0,
             0.0,
-            1.05,
-            1.04,
+            1.0,
+            1.0,
         )
     };
 
@@ -786,41 +786,41 @@ fn edit_clip_advanced(opts: EditClipOptions) -> Result<String, String> {
         let (mut gm, mut br, mut ct, mut sat) = (gamma_val, opts.brightness, opts.contrast, opts.saturation);
         match opts.color_preset.as_str() {
             "night_boost" => {
-                gm *= 1.45;
-                br += 0.05;
-                ct *= 1.16;
-                sat *= 1.08;
+                gm *= 1.18;
+                br += 0.02;
+                ct *= 1.06;
+                sat *= 1.04;
             }
             "ultra_dark" => {
-                gm *= 1.85;
-                br += 0.09;
-                ct *= 1.22;
-                sat *= 1.06;
+                gm *= 1.35;
+                br += 0.03;
+                ct *= 1.08;
+                sat *= 1.02;
             }
             "hdr_punch" => {
-                gm *= 1.12;
-                ct *= 1.22;
-                sat *= 1.28;
+                gm *= 1.06;
+                ct *= 1.10;
+                sat *= 1.12;
             }
             "vibrant" => {
-                ct *= 1.10;
-                sat *= 1.38;
+                ct *= 1.05;
+                sat *= 1.15;
             }
             "cinematic" => {
-                br -= 0.03;
-                ct *= 1.18;
-                sat *= 0.88;
+                br -= 0.015;
+                ct *= 1.08;
+                sat *= 0.92;
             }
             "contrast" => {
-                ct *= 1.28;
+                ct *= 1.12;
             }
             "noir" => {
                 sat = 0.0;
-                ct *= 1.22;
+                ct *= 1.10;
             }
             "cool" => {
-                sat *= 1.15;
-                vf.push("colorbalance=bs=0.10:bm=0.06:gs=0.04".to_string());
+                sat *= 1.08;
+                vf.push("colorbalance=bs=0.05:bm=0.03:gs=0.02".to_string());
             }
             _ => {}
         }
@@ -949,14 +949,24 @@ fn edit_clip_advanced(opts: EditClipOptions) -> Result<String, String> {
             chain.push(format!("volume={vol:.2}"));
             for (range_idx, (rs, re, replacement)) in ranges.iter().enumerate() {
                 chain.push(format!("volume=0:enable='between(t\\,{rs:.2}\\,{re:.2})'"));
-                if let Some(kind) = replacement.as_deref().filter(|kind| *kind != "silence") {
-                    let (frequency, level) = if kind == "beep" { (880, 0.26) } else { (240, 0.34) };
+                if let Some(kind) = replacement.as_deref().filter(|kind| *kind == "beep" || *kind == "quack") {
                     let rep_label = format!("rep{i}_{range_idx}");
-                    let rep_duration = (re - rs).max(0.1);
                     let delay_ms = (rs.max(0.0) * 1000.0).round() as u64;
-                    fc_parts.push(format!(
-                        "sine=frequency={frequency}:sample_rate=48000:duration={rep_duration:.2},volume={level:.2},adelay={delay_ms}|{delay_ms}[{rep_label}]"
-                    ));
+                    if kind == "beep" {
+                        let rep_duration = (re - rs).max(0.1);
+                        fc_parts.push(format!(
+                            "sine=frequency=880:sample_rate=48000:duration={rep_duration:.2},volume=0.26,adelay={delay_ms}|{delay_ms}[{rep_label}]"
+                        ));
+                    } else {
+                        // A short, descending harmonic honk reads as a duck quack rather
+                        // than the continuous low tone that used to be called a quack.
+                        let rep_duration = (re - rs).clamp(0.08, 0.32);
+                        let fade_out = (rep_duration * 0.25).max(0.02);
+                        let fade_start = (rep_duration - fade_out).max(0.0);
+                        fc_parts.push(format!(
+                            "aevalsrc=0.18*(sin(2*PI*(520*t-460*t*t))+0.48*sin(2*PI*(1040*t-920*t*t))+0.2*sin(2*PI*(1560*t-1380*t*t))):s=48000:d={rep_duration:.2},afade=t=in:st=0:d=0.01,afade=t=out:st={fade_start:.2}:d={fade_out:.2},adelay={delay_ms}|{delay_ms}[{rep_label}]"
+                        ));
+                    }
                     mix_labels.push(format!("[{rep_label}]"));
                 }
             }

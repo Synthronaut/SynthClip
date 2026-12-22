@@ -58,9 +58,12 @@
 - **Theme:** Minimalist dark-mode UI, thin geometric sans-serif typography.
 - **Game Cards:** Scans installed game directories, caches vertical cover art (SteamGridDB API), and displays cards with a single **Record / Ignore** toggle plus optional per-game resolution/FPS overrides.
 - **Simple Configuration:** Resolution & FPS sliders displaying plain-English performance trade-offs (e.g., *1080p 60fps: ~1–2% GPU, ~180MB VRAM*).
-- **Clip Library & Post-Processing:**
-  - Quick-export buttons (*Last 30s / 60s / 3m*).
-  - Independent audio track mute/volume sliders per clip.
+- **Game Collections & Post-Processing:**
+  - Games is the primary clip browser; opening a game shows that game's recordings in its own collection. Unassociated work appears under **Other recordings**.
+  - Clips receive a game-and-capture-time name by default and can be renamed in the collection. Do not use a generic “Last 30 seconds” label as the clip name.
+  - The edit timeline has separate video, Game, Discord, microphone, and analytics lanes when those sources exist. Each lane has its own visibility control.
+  - Independent audio track mute/volume controls and selected time-range replacement with silence, beep, or quack.
+  - The source/look comparison divider appears only after a visual edit is applied and can be dragged over the preview.
   - **Post-Save Telemetry Auto-Tagger:** Parses `.telemetry.jsonl` on clip save/open to drop timeline markers for:
     - VRAM >= 9.5 GB
     - Frame-time spike > 50 ms

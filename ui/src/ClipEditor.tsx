@@ -83,6 +83,15 @@ export default function ClipEditor({
   const [analyzingLight, setAnalyzingLight] = useState(false);
   const [lightNote, setLightNote] = useState<string | null>(null);
   const [comparePosition, setComparePosition] = useState(50);
+  const hasVisualEdits =
+    colorPreset !== "original" ||
+    Math.abs(gamma - 1) > 0.001 ||
+    Math.abs(brightness) > 0.001 ||
+    Math.abs(contrast - 1) > 0.001 ||
+    Math.abs(saturation - 1) > 0.001 ||
+    motionEffect !== "none" ||
+    fadeIn > 0 ||
+    fadeOut > 0;
 
   // Text overlay
   const [textOverlay, setTextOverlay] = useState("");
@@ -412,9 +421,9 @@ export default function ClipEditor({
   // Compute effective gamma (matches FFmpeg eq=gamma=...)
   const effectiveGamma = useMemo(() => {
     let g = gamma;
-    if (colorPreset === "night_boost") g *= 1.45;
-    else if (colorPreset === "ultra_dark") g *= 1.85;
-    else if (colorPreset === "hdr_punch") g *= 1.12;
+    if (colorPreset === "night_boost") g *= 1.18;
+    else if (colorPreset === "ultra_dark") g *= 1.35;
+    else if (colorPreset === "hdr_punch") g *= 1.06;
     return Math.max(0.4, Math.min(3.0, g));
   }, [gamma, colorPreset]);
 
@@ -425,31 +434,31 @@ export default function ClipEditor({
     let sat = saturation;
     let extra = "";
     if (colorPreset === "night_boost") {
-      br += 0.05;
-      ct *= 1.16;
-      sat *= 1.08;
+      br += 0.02;
+      ct *= 1.06;
+      sat *= 1.04;
     } else if (colorPreset === "ultra_dark") {
-      br += 0.09;
-      ct *= 1.22;
-      sat *= 1.06;
+      br += 0.03;
+      ct *= 1.08;
+      sat *= 1.02;
     } else if (colorPreset === "hdr_punch") {
-      ct *= 1.22;
-      sat *= 1.28;
+      ct *= 1.10;
+      sat *= 1.12;
     } else if (colorPreset === "vibrant") {
-      ct *= 1.1;
-      sat *= 1.38;
+      ct *= 1.05;
+      sat *= 1.15;
     } else if (colorPreset === "cinematic") {
-      br *= 0.97;
-      ct *= 1.18;
-      sat *= 0.88;
+      br *= 0.985;
+      ct *= 1.08;
+      sat *= 0.92;
     } else if (colorPreset === "contrast") {
-      ct *= 1.28;
+      ct *= 1.12;
     } else if (colorPreset === "noir") {
       sat = 0;
-      ct *= 1.22;
+      ct *= 1.10;
     } else if (colorPreset === "cool") {
-      sat *= 1.15;
-      extra = " hue-rotate(12deg)";
+      sat *= 1.08;
+      extra = " hue-rotate(6deg)";
     }
     const gammaRef = Math.abs(effectiveGamma - 1.0) > 0.01 ? " url(#synthclip-gamma-filter)" : "";
     return `brightness(${br.toFixed(2)}) contrast(${ct.toFixed(2)}) saturate(${sat.toFixed(2)})${extra}${gammaRef}`;
@@ -590,6 +599,7 @@ export default function ClipEditor({
                   transform: motionTransform,
                 }}
               />
+              {activeTab === "effects" && hasVisualEdits && <>
               <video
                 ref={originalVideoRef}
                 src={srcUrl}
@@ -655,6 +665,7 @@ export default function ClipEditor({
                 onInput={(e) => setComparePosition(Number(e.currentTarget.value))}
                 onChange={(e) => setComparePosition(Number(e.target.value))}
               />
+              </>}
               {burnTelemetry && (
                 <div className="editor-hud-badge">
                   SynthClip &nbsp;{fmtTime(currentTime)}
@@ -936,11 +947,15 @@ export default function ClipEditor({
                       {lightNote}
                     </small>
                   )}
-                  <div className="preview-action-row">
-                    <span>Drag the Source / Look Preview divider on the video.</span>
-                    <button className="btn btn-sm" onClick={() => setComparePosition(100)}>Show full look</button>
-                    <button className="btn btn-sm" onClick={() => setComparePosition(50)}>Split view</button>
-                  </div>
+                  {hasVisualEdits ? (
+                    <div className="preview-action-row">
+                      <span>Drag the Source / Look Preview divider on the video.</span>
+                      <button className="btn btn-sm" onClick={() => setComparePosition(100)}>Show full look</button>
+                      <button className="btn btn-sm" onClick={() => setComparePosition(50)}>Split view</button>
+                    </div>
+                  ) : (
+                    <small className="preview-action-row">Apply a visual effect to compare it with the source.</small>
+                  )}
                 </div>
                 <div className="field">
                   <label>Color &amp; Low-Light Presets</label>

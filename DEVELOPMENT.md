@@ -26,4 +26,6 @@ Never claim a UI feature is complete based only on source changes; the built app
 - Clips are named with game and capture date/time by default and can be renamed directly from the game collection.
 - The editor timeline exposes video, audio, and analytics lanes with per-track visibility.
 - Audio censor ranges support silence, beep, and quack replacements.
+- Source/look comparison appears only after a visual edit is active; the divider must drag across the preview and remain hidden in Trim and on the untouched Original effect state.
+- Games is the clip browser. Opening a game replaces the grid with that game's collection; do not append its clips below the game cards.
 - New captures use independent Windows process-loopback lanes for Game and Discord when the target processes are available; legacy clips may retain a mixed audio lane and are labeled accordingly.
