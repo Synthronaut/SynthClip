@@ -4,7 +4,6 @@ import {
   ArrowLeft,
   Download,
   Film,
-  Image as ImageIcon,
   Music,
   Pause,
   Play,
@@ -23,6 +22,15 @@ import type { ClipEntry, TelemetrySample } from "./types";
 import { formatClipTimeRange } from "./TelemetryModal";
 
 type EditorTab = "trim" | "effects" | "text" | "audio";
+type AudioRangeDrag = {
+  trackIndex: number;
+  rangeIndex: number;
+  mode: "move" | "start" | "end";
+  startX: number;
+  initialStart: number;
+  initialEnd: number;
+  laneWidth: number;
+};
 
 interface ClipEditorProps {
   clip: ClipEntry;
@@ -127,6 +135,7 @@ export default function ClipEditor({
   const [selectedTrackIndex, setSelectedTrackIndex] = useState<number | null>(initialTracks[0]?.index ?? null);
   const [audioSelection, setAudioSelection] = useState<{ start: number; end: number } | null>(null);
   const [selectingTrackIndex, setSelectingTrackIndex] = useState<number | null>(null);
+  const [audioRangeDrag, setAudioRangeDrag] = useState<AudioRangeDrag | null>(null);
   const audioSelectionStart = useRef(0);
   const [telemetrySamples, setTelemetrySamples] = useState<TelemetrySample[]>([]);
 
@@ -169,10 +178,43 @@ export default function ClipEditor({
     };
   }, [selectingTrackIndex, duration]);
 
+  useEffect(() => {
+    if (!audioRangeDrag) return;
+    const onMove = (e: PointerEvent) => {
+      const delta = ((e.clientX - audioRangeDrag.startX) / audioRangeDrag.laneWidth) * duration;
+      setTrackMixer((prev) => prev.map((track) => {
+        if (track.index !== audioRangeDrag.trackIndex) return track;
+        return {
+          ...track,
+          mute_ranges: track.mute_ranges.map((range, index) => {
+            if (index !== audioRangeDrag.rangeIndex) return range;
+            if (audioRangeDrag.mode === "start") {
+              return { ...range, start: Math.max(0, Math.min(audioRangeDrag.initialEnd - 0.15, audioRangeDrag.initialStart + delta)) };
+            }
+            if (audioRangeDrag.mode === "end") {
+              return { ...range, end: Math.min(duration, Math.max(audioRangeDrag.initialStart + 0.15, audioRangeDrag.initialEnd + delta)) };
+            }
+            const width = audioRangeDrag.initialEnd - audioRangeDrag.initialStart;
+            const start = Math.max(0, Math.min(duration - width, audioRangeDrag.initialStart + delta));
+            return { ...range, start, end: start + width };
+          }),
+        };
+      }));
+    };
+    const onUp = () => setAudioRangeDrag(null);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+  }, [audioRangeDrag, duration]);
+
   const addCensorRange = (trackIndex: number, mode = censorMode) => {
-    const selected = trackIndex === selectedTrackIndex && audioSelection && audioSelection.end - audioSelection.start > 0.15
-      ? audioSelection
-      : { start: Math.max(trimStart, Math.round(currentTime * 10) / 10), end: Math.min(trimEnd, Math.max(trimStart, Math.round(currentTime * 10) / 10) + 5) };
+    if (trackIndex !== selectedTrackIndex || !audioSelection || audioSelection.end - audioSelection.start <= 0.15) return;
+    const selected = audioSelection;
     setTrackMixer((prev) => prev.map((t) => t.index === trackIndex
       ? { ...t, mute_ranges: [...t.mute_ranges, { ...selected, replacement: mode }] }
       : t));
@@ -542,23 +584,6 @@ export default function ClipEditor({
           <button className="btn btn-sm" onClick={resetAll} title="Reset edits">
             <RotateCcw size={13} /> Reset
           </button>
-          <button
-            className="btn btn-sm"
-            onClick={async () => {
-              try {
-                const out = await invoke<string>("generate_contact_sheet", {
-                  clipDir: clip.dir,
-                  videoFile: clip.meta.video_file,
-                  interval: 5,
-                });
-                showToast(`Contact sheet saved: ${out.split(/[\\/]/).pop()}`);
-              } catch (e) {
-                showToast(String(e));
-              }
-            }}
-          >
-            <ImageIcon size={13} /> Contact Sheet
-          </button>
           <button className="btn btn-primary btn-sm" disabled={exporting} onClick={handleExport}>
             <Download size={14} /> {exporting ? "Exporting..." : "Export Clip"}
           </button>
@@ -652,19 +677,6 @@ export default function ClipEditor({
               </div>
               <div className="preview-compare-label original">Source</div>
               <div className="preview-compare-label edited">Look preview</div>
-              <input
-                className="preview-compare-slider"
-                type="range"
-                min="0"
-                max="100"
-                step="1"
-                value={comparePosition}
-                aria-label="Original and edited preview split"
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={(e) => e.stopPropagation()}
-                onInput={(e) => setComparePosition(Number(e.currentTarget.value))}
-                onChange={(e) => setComparePosition(Number(e.target.value))}
-              />
               </>}
               {burnTelemetry && (
                 <div className="editor-hud-badge">
@@ -684,6 +696,21 @@ export default function ClipEditor({
                   {textOverlay}
                 </div>
               )}
+              <input
+                className="preview-playback-scrubber"
+                type="range"
+                min="0"
+                max={duration}
+                step="0.01"
+                value={currentTime}
+                aria-label="Clip playback position"
+                title={`${fmtTime(currentTime)} / ${fmtTime(duration)}`}
+                style={{ "--playhead": `${duration > 0 ? (currentTime / duration) * 100 : 0}%` } as React.CSSProperties}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
+                onInput={(e) => seekTo(Number(e.currentTarget.value))}
+                onChange={(e) => seekTo(Number(e.currentTarget.value))}
+              />
             </div>
           </div>
 
@@ -790,7 +817,55 @@ export default function ClipEditor({
                     >
                       <div className="audio-waveform" />
                       {trk.mute_ranges.map((rng, ri) => (
-                        <div key={ri} className={`audio-censor-range censor-${rng.replacement || "silence"}`} style={{ left: `${(rng.start / duration) * 100}%`, width: `${Math.max(0.4, ((rng.end - rng.start) / duration) * 100)}%` }} title={`${rng.replacement || "silence"} ${fmtTime(rng.start)}–${fmtTime(rng.end)}`} />
+                        <div
+                          key={ri}
+                          className={`audio-censor-range censor-${rng.replacement || "silence"}`}
+                          style={{ left: `${(rng.start / duration) * 100}%`, width: `${Math.max(0.4, ((rng.end - rng.start) / duration) * 100)}%` }}
+                          title={`${rng.replacement || "silence"} ${fmtTime(rng.start)}–${fmtTime(rng.end)} · drag to move, edges to resize, right-click or Delete to remove`}
+                          role="button"
+                          tabIndex={0}
+                          aria-label={`${rng.replacement || "silence"} range ${fmtTime(rng.start)} to ${fmtTime(rng.end)} on ${trk.label}`}
+                          onPointerDown={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            const trackRect = e.currentTarget.parentElement!.getBoundingClientRect();
+                            const edge = (e.target as HTMLElement).closest<HTMLElement>("[data-edge]")?.dataset.edge;
+                            setAudioRangeDrag({
+                              trackIndex: trk.index,
+                              rangeIndex: ri,
+                              mode: edge === "start" || edge === "end" ? edge : "move",
+                              startX: e.clientX,
+                              initialStart: rng.start,
+                              initialEnd: rng.end,
+                              laneWidth: trackRect.width,
+                            });
+                          }}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedTrackIndex(trk.index);
+                            setAudioSelection({ start: rng.start, end: rng.end });
+                            seekTo(rng.start);
+                          }}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setTrackMixer((prev) => prev.map((track) => track.index === trk.index
+                              ? { ...track, mute_ranges: track.mute_ranges.filter((_, index) => index !== ri) }
+                              : track));
+                            showToast("Censor range removed");
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key !== "Delete" && e.key !== "Backspace") return;
+                            e.preventDefault();
+                            setTrackMixer((prev) => prev.map((track) => track.index === trk.index
+                              ? { ...track, mute_ranges: track.mute_ranges.filter((_, index) => index !== ri) }
+                              : track));
+                          }}
+                        >
+                          <span className="audio-censor-handle" data-edge="start" />
+                          <span className="audio-censor-handle" data-edge="end" />
+                        </div>
                       ))}
                       {audioSelection && selectedTrackIndex === trk.index && (
                         <div className="audio-selection" style={{ left: `${(audioSelection.start / duration) * 100}%`, width: `${Math.max(0.4, ((audioSelection.end - audioSelection.start) / duration) * 100)}%` }} />
@@ -1264,13 +1339,6 @@ export default function ClipEditor({
                         </button>
                       </div>
                     ))}
-                    <button
-                      className="btn btn-sm"
-                      style={{ alignSelf: "flex-start", fontSize: 11, padding: "4px 8px" }}
-                      onClick={() => addCensorRange(trk.index)}
-                    >
-                      + Add {censorMode === "silence" ? "silence" : censorMode} range
-                    </button>
                   </div>
                 ))}
 

@@ -27,5 +27,8 @@ Never claim a UI feature is complete based only on source changes; the built app
 - The editor timeline exposes video, audio, and analytics lanes with per-track visibility.
 - Audio censor ranges support silence, beep, and quack replacements.
 - Source/look comparison appears only after a visual edit is active; the divider must drag across the preview and remain hidden in Trim and on the untouched Original effect state.
+- The source/look divider is a subtle dotted overlay. Clip playback has its own scrubber and playhead; moving the comparison divider never changes playback position.
+- The editor preview uses the available content width; Trim, Effects, Text, and Audio controls sit below it. The editor has no Contact Sheet button.
+- Audio censor ranges can be selected on an individual lane, moved, resized from either edge, replaced, and removed by context-click or Delete. Range creation uses the selected timeline interval, without duplicate add-range buttons.
 - Games is the clip browser. Opening a game replaces the grid with that game's collection; do not append its clips below the game cards.
 - New captures use independent Windows process-loopback lanes for Game and Discord when the target processes are available; legacy clips may retain a mixed audio lane and are labeled accordingly.

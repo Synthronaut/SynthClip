@@ -708,7 +708,7 @@ html, body, #root {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  height: calc(100vh - 52px);
+  min-height: calc(100vh - 104px);
 }
 
 .editor-topbar {
@@ -721,11 +721,9 @@ html, body, #root {
 }
 
 .editor-body {
-  display: grid;
-  grid-template-columns: 1fr 310px;
+  display: flex;
+  flex-direction: column;
   gap: 16px;
-  flex: 1;
-  min-height: 0;
 }
 
 .editor-preview-col {
@@ -736,7 +734,10 @@ html, body, #root {
 }
 
 .editor-stage {
-  flex: 1;
+  flex: none;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 16 / 9;
   background: #06080c;
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -744,7 +745,7 @@ html, body, #root {
   align-items: center;
   justify-content: center;
   overflow: hidden;
-  min-height: 260px;
+  min-height: 0;
 }
 
 .editor-frame {
@@ -781,15 +782,51 @@ html, body, #root {
   transition: filter 120ms ease;
 }
 
-.preview-compare-slider {
+.preview-playback-scrubber {
   position: absolute;
-  left: 14px;
-  right: 14px;
-  bottom: 12px;
-  width: calc(100% - 28px);
-  z-index: 8;
-  accent-color: var(--cyan);
-  opacity: .9;
+  left: 16px;
+  bottom: 10px;
+  width: calc(100% - 32px);
+  height: 18px;
+  z-index: 9;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+  touch-action: none;
+}
+.preview-playback-scrubber::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--cyan) 0 var(--playhead), rgba(255,255,255,.28) var(--playhead) 100%);
+  box-shadow: 0 1px 6px rgba(0,0,0,.55);
+}
+.preview-playback-scrubber::-webkit-slider-thumb {
+  appearance: none;
+  width: 11px;
+  height: 11px;
+  margin-top: -3.5px;
+  border: 2px solid #071318;
+  border-radius: 50%;
+  background: var(--cyan);
+  box-shadow: 0 0 0 1px rgba(46,230,214,.75), 0 1px 5px rgba(0,0,0,.5);
+}
+.preview-playback-scrubber::-moz-range-track {
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255,255,255,.28);
+}
+.preview-playback-scrubber::-moz-range-progress {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--cyan);
+}
+.preview-playback-scrubber::-moz-range-thumb {
+  width: 8px;
+  height: 8px;
+  border: 2px solid #071318;
+  border-radius: 50%;
+  background: var(--cyan);
+  box-shadow: 0 0 0 1px rgba(46,230,214,.75);
 }
 
 .preview-compare-label {
@@ -826,9 +863,9 @@ html, body, #root {
   top: 0;
   bottom: 0;
   left: 19px;
-  width: 2px;
-  background: #fff;
-  box-shadow: 0 0 12px rgba(0,0,0,.8);
+  width: 0;
+  border-left: 2px dotted rgba(255,255,255,.62);
+  filter: drop-shadow(0 0 4px rgba(0,0,0,.85));
 }
 .preview-compare-grip {
   position: absolute;
@@ -837,14 +874,15 @@ html, body, #root {
   transform: translate(-50%, -50%);
   display: grid;
   place-items: center;
-  width: 28px;
-  height: 28px;
+  width: 25px;
+  height: 34px;
   border-radius: 50%;
-  background: rgba(10,13,18,.9);
-  border: 1px solid rgba(255,255,255,.75);
-  color: #fff;
+  background: rgba(10,13,18,.58);
+  border: 1px solid rgba(255,255,255,.52);
+  color: rgba(255,255,255,.85);
   font-size: 14px;
   pointer-events: none;
+  backdrop-filter: blur(5px);
 }
 
 .editor-hud-badge {
@@ -1035,12 +1073,12 @@ html, body, #root {
 }
 
 .editor-panel {
-  flex: 1;
+  flex: none;
   background: var(--bg-surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 14px;
-  overflow-y: auto;
+  overflow: visible;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -1229,6 +1267,35 @@ html, body, #root {
   border-radius: 4px;
   z-index: 2;
   opacity: .88;
+  cursor: grab;
+  touch-action: none;
+  overflow: hidden;
+  user-select: none;
+}
+.audio-censor-range:active { cursor: grabbing; }
+.audio-censor-range:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+.audio-censor-handle {
+  position: absolute;
+  top: -1px;
+  bottom: -1px;
+  width: 7px;
+  cursor: ew-resize;
+  background: rgba(255,255,255,.28);
+}
+.audio-censor-handle[data-edge="start"] { left: 0; border-radius: 4px 0 0 4px; }
+.audio-censor-handle[data-edge="end"] { right: 0; border-radius: 0 4px 4px 0; }
+.audio-censor-handle::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 2px;
+  height: 10px;
+  transform: translate(-50%, -50%);
+  border-left: 1px dotted rgba(255,255,255,.8);
 }
 .audio-selection {
   position: absolute;
