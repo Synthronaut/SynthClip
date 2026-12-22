@@ -28,14 +28,13 @@ use synthclip_common::{
 };
 use telemetry::TelemetryCollector;
 use tracing::{error, info, warn};
-use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-    TH32CS_SNAPPROCESS,
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, GetWindowTextW,
+    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
 };
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -295,8 +294,11 @@ fn main() -> Result<()> {
     if let Some(s) = cli.segment_seconds {
         cfg.segment_seconds = s.max(1);
     }
+    cfg.replay_buffer_seconds = cfg
+        .replay_buffer_seconds
+        .clamp(cfg.segment_seconds, 3600.max(cfg.segment_seconds));
     if let Some(r) = cli.replay_buffer_seconds {
-        cfg.replay_buffer_seconds = r.max(cfg.segment_seconds);
+        cfg.replay_buffer_seconds = r.clamp(cfg.segment_seconds, 3600.max(cfg.segment_seconds));
     }
     if let Some(m) = cli.monitor {
         cfg.monitor_index = m;
@@ -367,10 +369,11 @@ fn main() -> Result<()> {
     ));
     let mut audio_mgr = audio::AudioCaptureManager::start(
         cfg.replay_buffer_seconds,
+        cfg.buffer_dir.join("audio_ring"),
         mic_muted_flag.clone(),
         game_pid.clone(),
         discord_pid.clone(),
-    );
+    )?;
 
     chimes::play_start(cfg.chimes_enabled);
 
@@ -390,6 +393,7 @@ fn main() -> Result<()> {
     let mut dropped_ticks: u64 = 0;
     let mut mic_muted = false;
     let mut manual_recording = false;
+    let mut manual_game: Option<String> = None;
     let mut killed_by_hotkey = false;
     let mut last_saved_clip: Option<String> = None;
     let mut last_error: Option<String> = None;
@@ -440,7 +444,15 @@ fn main() -> Result<()> {
                         cfg.privacy_shield_enabled = new_cfg.privacy_shield_enabled;
                         cfg.telemetry_enabled = new_cfg.telemetry_enabled;
                         cfg.chimes_enabled = new_cfg.chimes_enabled;
-                        info!("Config reloaded (privacy_shield={}, telemetry={})", cfg.privacy_shield_enabled, cfg.telemetry_enabled);
+                        cfg.replay_buffer_seconds = new_cfg
+                            .replay_buffer_seconds
+                            .clamp(cfg.segment_seconds, 3600.max(cfg.segment_seconds));
+                        ring.set_max_window_seconds(cfg.replay_buffer_seconds);
+                        audio_mgr.resize_buffers(cfg.replay_buffer_seconds);
+                        info!(
+                            "Config reloaded (privacy_shield={}, telemetry={})",
+                            cfg.privacy_shield_enabled, cfg.telemetry_enabled
+                        );
                     }
                 }
                 _ => {}
@@ -472,9 +484,63 @@ fn main() -> Result<()> {
                     chimes::play_bookmark(cfg.chimes_enabled);
                 }
                 HotkeyEvent::ToggleManual => {
-                    manual_recording = !manual_recording;
-                    info!("Manual continuous recording: {manual_recording}");
-                    chimes::play_mic_toggle(cfg.chimes_enabled);
+                    if manual_recording {
+                        let (session_audio, audio_error) = match audio_mgr.finish_manual_session() {
+                            Ok(paths) => (paths, None),
+                            Err(e) => {
+                                error!("Could not finalize full-session audio: {e}");
+                                (None, Some(e.to_string()))
+                            }
+                        };
+                        match ring.finish_manual_recording(
+                            manual_game.take(),
+                            Some(&audio_mgr),
+                            session_audio.as_ref(),
+                        ) {
+                            Ok(path) => {
+                                last_saved_clip = path
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().to_string());
+                                last_error = audio_error;
+                                if let Some(paths) = session_audio {
+                                    let _ = fs::remove_dir_all(paths.directory);
+                                }
+                                if last_error.is_some() {
+                                    chimes::play_error(cfg.chimes_enabled);
+                                } else {
+                                    chimes::play_saved(cfg.chimes_enabled);
+                                }
+                            }
+                            Err(e) => {
+                                error!("Full-session recording save failed: {e}");
+                                last_error = Some(e.to_string());
+                                chimes::play_error(cfg.chimes_enabled);
+                            }
+                        }
+                        manual_recording = false;
+                    } else {
+                        let stamp = Utc::now().format("%Y%m%d_%H%M%S");
+                        let directory = cfg.buffer_dir.join(format!("manual_session_{stamp}"));
+                        match audio_mgr.start_manual_session(directory) {
+                            Ok(()) => match ring.start_manual_recording() {
+                                Ok(()) => {
+                                    let title = foreground_window_title();
+                                    manual_game = if title.is_empty() { None } else { Some(title) };
+                                    manual_recording = true;
+                                    info!("Full-session recording started");
+                                    chimes::play_mic_toggle(cfg.chimes_enabled);
+                                }
+                                Err(e) => {
+                                    let _ = audio_mgr.finish_manual_session();
+                                    last_error = Some(e.to_string());
+                                }
+                            },
+                            Err(e) => {
+                                last_error = Some(e.to_string());
+                                error!("Could not start full-session audio: {e}");
+                            }
+                        }
+                    }
                 }
                 HotkeyEvent::ToggleMic => {
                     mic_muted = !mic_muted;
@@ -501,12 +567,28 @@ fn main() -> Result<()> {
                             let mut cmd = std::process::Command::new(ffmpeg);
                             cmd.args(["-y", "-loglevel", "error"]);
                             let mut inputs = 0usize;
-                            if hg { cmd.arg("-i").arg(&g_wav); inputs += 1; }
-                            if hd { cmd.arg("-i").arg(&d_wav); inputs += 1; }
-                            if hm { cmd.arg("-i").arg(&m_wav); inputs += 1; }
+                            if hg {
+                                cmd.arg("-i").arg(&g_wav);
+                                inputs += 1;
+                            }
+                            if hd {
+                                cmd.arg("-i").arg(&d_wav);
+                                inputs += 1;
+                            }
+                            if hm {
+                                cmd.arg("-i").arg(&m_wav);
+                                inputs += 1;
+                            }
                             if inputs > 1 {
-                                let labels = (0..inputs).map(|i| format!("[{i}:a:0]")).collect::<String>();
-                                cmd.args(["-filter_complex", &format!("{labels}amix=inputs={inputs}:duration=longest"), "-b:a", "128k"]);
+                                let labels = (0..inputs)
+                                    .map(|i| format!("[{i}:a:0]"))
+                                    .collect::<String>();
+                                cmd.args([
+                                    "-filter_complex",
+                                    &format!("{labels}amix=inputs={inputs}:duration=longest"),
+                                    "-b:a",
+                                    "128k",
+                                ]);
                             } else {
                                 cmd.args(["-b:a", "128k"]);
                             }
@@ -616,7 +698,10 @@ fn main() -> Result<()> {
             if let Some(pid) = configured_game_pid(&cfg) {
                 game_pid.store(pid, Ordering::Relaxed);
             }
-            discord_pid.store(process_id_by_exe("Discord.exe").unwrap_or(0), Ordering::Relaxed);
+            discord_pid.store(
+                process_id_by_exe("Discord.exe").unwrap_or(0),
+                Ordering::Relaxed,
+            );
             let elapsed_s = last_status_at.elapsed().as_secs_f64().max(0.001);
             if stats_frames > 0 {
                 last_fps = stats_frames as f64 / elapsed_s;

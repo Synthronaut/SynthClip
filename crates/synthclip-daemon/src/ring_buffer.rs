@@ -1,6 +1,7 @@
 //! 5-second segmented disk ring buffer on NVMe #2 with crash-orphan recovery,
 //! pending bookmarks/tags, telemetry sidecar flush, and instant FFmpeg MP4 remux.
 
+use crate::audio::{AudioCaptureManager, SessionAudioPaths};
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use std::collections::VecDeque;
@@ -31,6 +32,7 @@ pub struct RingBuffer {
 
     next_index: u64,
     segments: VecDeque<SegmentMeta>,
+    manual_start_index: Option<u64>,
     current_writer: Option<BufWriter<File>>,
     current_file: String,
     current_frames: u64,
@@ -52,7 +54,11 @@ fn safe_game_folder(raw: &str) -> String {
         .trim()
         .trim_matches('.')
         .to_string();
-    if cleaned.is_empty() { "Other Recordings".to_string() } else { cleaned }
+    if cleaned.is_empty() {
+        "Other Recordings".to_string()
+    } else {
+        cleaned
+    }
 }
 
 impl RingBuffer {
@@ -128,6 +134,7 @@ impl RingBuffer {
             max_window_seconds: max_window_seconds.max(segment_seconds.max(1)),
             next_index: 1,
             segments: VecDeque::new(),
+            manual_start_index: None,
             current_writer: None,
             current_file: String::new(),
             current_frames: 0,
@@ -146,7 +153,8 @@ impl RingBuffer {
     }
 
     pub fn write_packet(&mut self, bytes: &[u8], is_idr: bool) -> Result<()> {
-        if self.current_writer.is_none() || (is_idr && self.current_frames >= self.frames_per_segment)
+        if self.current_writer.is_none()
+            || (is_idr && self.current_frames >= self.frames_per_segment)
         {
             self.rotate_segment()?;
         }
@@ -173,12 +181,14 @@ impl RingBuffer {
     }
 
     pub fn drop_bookmark(&mut self, note: &str) {
-        self.pending_bookmarks.push((self.session_elapsed_s, note.to_string()));
+        self.pending_bookmarks
+            .push((self.session_elapsed_s, note.to_string()));
         self.prune_markers();
     }
 
     pub fn tag_hardware_issue(&mut self, note: &str) {
-        self.pending_hardware_tags.push((self.session_elapsed_s, note.to_string()));
+        self.pending_hardware_tags
+            .push((self.session_elapsed_s, note.to_string()));
         self.prune_markers();
     }
 
@@ -237,6 +247,9 @@ impl RingBuffer {
     }
 
     fn prune_old(&mut self) {
+        if self.manual_start_index.is_some() {
+            return;
+        }
         let mut total_dur: f64 = self.segments.iter().map(|s| s.duration_seconds).sum();
         let max_dur = self.max_window_seconds as f64;
         while total_dur > max_dur && self.segments.len() > 1 {
@@ -247,6 +260,36 @@ impl RingBuffer {
         }
     }
 
+    pub fn set_max_window_seconds(&mut self, seconds: u32) {
+        self.max_window_seconds = seconds.max(self.segment_seconds);
+        self.prune_old();
+    }
+
+    pub fn start_manual_recording(&mut self) -> Result<()> {
+        if self.manual_start_index.is_some() {
+            return Ok(());
+        }
+        self.finalize_current_segment()?;
+        self.manual_start_index = Some(self.next_index);
+        Ok(())
+    }
+
+    pub fn finish_manual_recording(
+        &mut self,
+        game: Option<String>,
+        audio: Option<&AudioCaptureManager>,
+        session_audio: Option<&SessionAudioPaths>,
+    ) -> Result<PathBuf> {
+        let start_index = self
+            .manual_start_index
+            .ok_or_else(|| anyhow::anyhow!("No full-session recording is active"))?;
+        self.finalize_current_segment()?;
+        let result = self.save_replay_from_segments(game, audio, Some(start_index), session_audio);
+        self.manual_start_index = None;
+        self.prune_old();
+        result
+    }
+
     /// Stitches rolling buffer into `<clips_dir>/<id>/<id>.mp4` (via FFmpeg fast-remux
     /// with optional independent desktop & mic audio tracks) + `.meta.json` + `.telemetry.jsonl`.
     pub fn save_replay(
@@ -254,8 +297,22 @@ impl RingBuffer {
         game: Option<String>,
         audio: Option<&crate::audio::AudioCaptureManager>,
     ) -> Result<PathBuf> {
+        self.save_replay_from_segments(game, audio, None, None)
+    }
+
+    fn save_replay_from_segments(
+        &mut self,
+        game: Option<String>,
+        audio: Option<&AudioCaptureManager>,
+        start_index: Option<u64>,
+        session_audio: Option<&SessionAudioPaths>,
+    ) -> Result<PathBuf> {
         self.finalize_current_segment()?;
-        if self.segments.is_empty() {
+        if !self
+            .segments
+            .iter()
+            .any(|seg| start_index.map_or(true, |start| seg.index >= start))
+        {
             bail!("No recorded segments available to save yet");
         }
 
@@ -272,7 +329,11 @@ impl RingBuffer {
         let mut total_frames = 0u64;
         let mut total_bytes = 0u64;
 
-        for seg in &self.segments {
+        for seg in self
+            .segments
+            .iter()
+            .filter(|seg| start_index.map_or(true, |start| seg.index >= start))
+        {
             let seg_path = self.active_dir.join(&seg.file_name);
             let mut reader = File::open(&seg_path)
                 .with_context(|| format!("Missing segment {}", seg_path.display()))?;
@@ -288,7 +349,15 @@ impl RingBuffer {
         let game_wav = clip_dir.join("_game.wav");
         let discord_wav = clip_dir.join("_discord.wav");
         let mic_wav = clip_dir.join("_mic.wav");
-        let (has_game, has_discord, has_mic) = if let Some(a) = audio {
+        let (has_game, has_discord, has_mic) = if let Some(paths) = session_audio {
+            let copy_track =
+                |src: &Path, dst: &Path| -> bool { src.exists() && fs::copy(src, dst).is_ok() };
+            (
+                copy_track(&paths.game, &game_wav),
+                copy_track(&paths.discord, &discord_wav),
+                copy_track(&paths.microphone, &mic_wav),
+            )
+        } else if let Some(a) = audio {
             a.dump_tracks(&game_wav, &discord_wav, &mic_wav, total_duration)
         } else {
             (false, false, false)
@@ -369,7 +438,9 @@ impl RingBuffer {
             let _ = fs::remove_file(&mic_wav);
 
             if matches!(status, Ok(s) if s.success()) && mp4_path.exists() {
-                total_bytes = fs::metadata(&mp4_path).map(|m| m.len()).unwrap_or(total_bytes);
+                total_bytes = fs::metadata(&mp4_path)
+                    .map(|m| m.len())
+                    .unwrap_or(total_bytes);
                 let _ = fs::remove_file(&raw_path);
                 (mp4_name, false)
             } else {
@@ -437,7 +508,11 @@ impl RingBuffer {
         let game_label = game.clone().unwrap_or_else(|| "Unsorted".to_string());
         let meta = ClipMeta {
             id: clip_id.clone(),
-            display_name: Some(format!("{} · {}", game_label, created_at.format("%Y-%m-%d %H-%M-%S"))),
+            display_name: Some(format!(
+                "{} · {}",
+                game_label,
+                created_at.format("%Y-%m-%d %H-%M-%S")
+            )),
             folder: game_label.clone(),
             game,
             created_at,
@@ -526,11 +601,18 @@ impl RingBuffer {
 
             let meta = ClipMeta {
                 id: clip_id.clone(),
-                display_name: Some(format!("Crash Recovery · {}", Utc::now().format("%Y-%m-%d %H-%M-%S"))),
+                display_name: Some(format!(
+                    "Crash Recovery · {}",
+                    Utc::now().format("%Y-%m-%d %H-%M-%S")
+                )),
                 folder: "Crash Recovery".to_string(),
                 game: Some("Crash Recovery".to_string()),
                 created_at: Utc::now(),
-                codec: if ext == "hevc" { Codec::Hevc } else { Codec::H264 },
+                codec: if ext == "hevc" {
+                    Codec::Hevc
+                } else {
+                    Codec::H264
+                },
                 preset: self.preset,
                 width: self.width,
                 height: self.height,

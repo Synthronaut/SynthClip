@@ -30,7 +30,7 @@
   - Use dedicated NVENC silicon only (`P1–P4` fast presets).
 - **Audio Capture (Zero Virtual Cables):**
   - Native Windows **WASAPI Process Loopback** (`AUDIOCLNT_ACTIVATION_TYPE_PROCESS_LOOPBACK`).
-  - Auto-detects active audio processes and writes **independent audio tracks** into a single `.mkv` / fragmented `.mp4` container (Track 1: Game, Track 2: Discord, Track 3: Mic, Track 4+: Optional Browser/Other).
+  - Auto-detects active audio processes and writes **independent audio tracks** into a single `.mkv` / fragmented `.mp4` container (Game, Discord, and Mic each have their own editable audio track).
   - Because capture is process-scoped, the daemon's own hotkey audio chimes are **never** recorded.
 - **Independent Discord Voice Buffer:**
   - Separate, always-available rolling **60-minute Opus audio ring buffer** (~30–40 MB on disk) capturing Discord + Mic even when no game is running and video capture is off.
@@ -45,9 +45,9 @@
   - When toggled on, polls once per second (1 Hz): GPU/VRAM/Temps via **NVML**, CPU/RAM via Windows counters, and frame times via **ETW**.
   - Flushes line-by-line to `<clip_id>.telemetry.jsonl` alongside video chunks.
 - **Global Hotkeys (`Alt + Numpad`) & Subtle Audio Chimes:**
-  - `Alt + Num 1`: Save Replay (stitch last X minutes from ring buffer).
+  - `Alt + Num 1`: Save Replay (stitch the configurable 1–60 minute rolling replay buffer stored on NVMe #2).
   - `Alt + Num 2`: Drop Bookmark (append timestamp to `.meta.json`).
-  - `Alt + Num 3`: Toggle Manual Continuous Recording.
+  - `Alt + Num 3`: Toggle Manual Continuous Recording; stopping finalizes the whole session as a saved clip.
   - `Alt + Num 4`: Mute/Unmute Mic Track (does not mute Discord).
   - `Alt + Num 5`: Dump last 60 minutes of Discord + Mic audio buffer.
   - `Alt + Num 6`: Tag Hardware Issue / Stutter (append timestamp to `.meta.json`).
@@ -58,6 +58,7 @@
 - **Theme:** Minimalist dark-mode UI, thin geometric sans-serif typography.
 - **Game Cards:** Scans installed game directories, caches vertical cover art (SteamGridDB API), and displays cards with a single **Record / Ignore** toggle plus optional per-game resolution/FPS overrides.
 - **Simple Configuration:** Resolution & FPS sliders displaying plain-English performance trade-offs (e.g., *1080p 60fps: ~1–2% GPU, ~180MB VRAM*).
+- **Capture Controls:** Replay Buffer length is set in minutes (1–60). Video and independent Game / Discord / microphone audio replay chunks are stored on NVMe #2. Settings estimates rolling and full-session disk use from the chosen bitrate and buffer length. The Capture dashboard has a one-click full-session record/save control; it starts the recorder if needed and shows the `Alt + Num 3` shortcut.
 - **Game Collections & Post-Processing:**
   - Games is the primary clip browser; opening a game shows that game's recordings in its own collection. Unassociated work appears under **Other recordings**.
   - Clips receive a game-and-capture-time name by default and can be renamed in the collection. Do not use a generic “Last 30 seconds” label as the clip name.

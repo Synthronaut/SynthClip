@@ -1,5 +1,12 @@
 # SynthClip Development
 
+## Capture controls
+- Set the rolling replay window in **Settings → Replay Buffer (minutes)**. The supported range is 1–60 minutes; video and independent Game / Discord / microphone PCM audio are buffered on the configured NVMe buffer drive. `Alt + Num 1` saves that recent window.
+- The storage estimate below the recording controls recalculates from the selected video bitrate and replay window. It shows rolling video, up to three PCM audio tracks, the combined buffer, and full-session recording space per hour.
+- In the Clip Editor, the export size estimate follows the selected trim and playback speed and scales from the source clip’s average size; it is labeled approximate because effects and audio edits alter the result.
+- **Record Full Session** on the Capture dashboard starts capture and saves the entire session when pressed again. `Alt + Num 3` is the matching global hotkey. Game, Discord, and microphone audio are retained as separate tracks for the session.
+- The project repository is [SynthClip on GitHub](https://github.com/Synthronaut/SynthClip).
+
 ## Source repository
 
 The canonical source repository is:

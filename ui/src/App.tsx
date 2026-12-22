@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   Activity,
   Bookmark,
+  Circle,
   ExternalLink,
   FolderOpen,
   Gamepad2,
@@ -129,12 +130,42 @@ export default function App() {
     try {
       const res = await invoke<string>("send_command", { cmd });
       showToast(res || fallbackLabel);
-      if (cmd === "save" || cmd === "recover_orphans" || cmd === "discard_orphans") {
-        window.setTimeout(refreshClips, 800);
+      if (cmd === "save" || cmd === "toggle_manual" || cmd === "recover_orphans" || cmd === "discard_orphans") {
+        window.setTimeout(refreshClips, cmd === "toggle_manual" && status?.manual_recording ? 1200 : 800);
       }
       await refresh();
     } catch (e) {
       showToast(String(e));
+    }
+  };
+
+  const handleFullSession = async () => {
+    setBusy(true);
+    try {
+      if (!isRunning) {
+        showToast("Starting recorder and full-session capture…");
+        await invoke<string>("start_daemon");
+        let started = false;
+        for (let attempt = 0; attempt < 40; attempt += 1) {
+          await new Promise((resolve) => window.setTimeout(resolve, 250));
+          const next = await invoke<AppOverview>("get_overview");
+          setOverview(next);
+          if (next.status.running) {
+            started = true;
+            break;
+          }
+        }
+        if (!started) throw new Error("Recorder did not start. Check the recorder status and try again.");
+      }
+      const response = await invoke<string>("send_command", { cmd: "toggle_manual" });
+      showToast(response || (status?.manual_recording ? "Saving full-session clip…" : "Full-session recording started"));
+      await refresh();
+      if (status?.manual_recording) window.setTimeout(refreshClips, 1500);
+    } catch (e) {
+      showToast(String(e));
+      await refresh();
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -237,6 +268,12 @@ export default function App() {
   const isRunning = Boolean(status?.running);
   const vramGb = status ? status.vram_used_mb / 1024 : 0;
   const vramTotalGb = status && status.vram_total_mb > 0 ? status.vram_total_mb / 1024 : 10;
+  const replaySeconds = config?.replay_buffer_seconds ?? 120;
+  const videoBytesPerSecond = (config?.bitrate_kbps ?? 16000) * 1000 / 8;
+  const audioBytesPerSecond = 48_000 * 2 * 2 * 3;
+  const estimatedReplayVideoBytes = videoBytesPerSecond * replaySeconds;
+  const estimatedReplayAudioBytes = audioBytesPerSecond * replaySeconds;
+  const estimatedFullSessionBytesPerHour = (videoBytesPerSecond + audioBytesPerSecond) * 3600;
 
   return (
     <div className="app-shell">
@@ -289,6 +326,15 @@ export default function App() {
                 </p>
               </div>
               <div className="header-actions">
+                <button
+                  className={`btn ${status?.manual_recording ? "btn-danger" : ""}`}
+                  disabled={busy}
+                  onClick={handleFullSession}
+                  title="Alt + Num 3"
+                >
+                  {status?.manual_recording ? <Square size={14} /> : <Circle size={14} />}
+                  {status?.manual_recording ? "Stop & Save Session" : "Record Full Session"}
+                </button>
                 {config && (
                   <button className="btn" onClick={() => invoke("open_folder", { path: config?.clips_dir ?? "D:\\SynthClip\\clips" })}>
                     <FolderOpen size={15} /> Clips Folder
@@ -482,7 +528,7 @@ export default function App() {
                   <div className="hotkey-grid">
                     <div className="hotkey-item"><span>Save Replay</span><span className="kbd">Alt+Num1</span></div>
                     <div className="hotkey-item"><span>Bookmark</span><span className="kbd">Alt+Num2</span></div>
-                    <div className="hotkey-item"><span>Manual Rec</span><span className="kbd">Alt+Num3</span></div>
+                    <div className="hotkey-item"><span>Full-Session Record / Save</span><span className="kbd">Alt+Num3</span></div>
                     <div className="hotkey-item"><span>Mute Mic</span><span className="kbd">Alt+Num4</span></div>
                     <div className="hotkey-item"><span>Discord Audio</span><span className="kbd">Alt+Num5</span></div>
                     <div className="hotkey-item"><span>Tag Stutter</span><span className="kbd">Alt+Num6</span></div>
@@ -690,20 +736,48 @@ export default function App() {
               </div>
               <div className="control-row">
                 <div className="control-label">
-                  <strong>Replay Window (seconds)</strong>
-                  <small>120s = 2 minutes rolling buffer on D:\</small>
+                  <strong>Replay Buffer (minutes)</strong>
+                  <small>Save Replay keeps this many minutes before the hotkey or button is pressed · 1–60 minutes</small>
                 </div>
                 <input
                   className="input"
                   type="number"
-                  value={config.replay_buffer_seconds}
+                  min={1}
+                  max={60}
+                  step={1}
+                  value={Math.max(1, Math.round(config.replay_buffer_seconds / 60))}
                   onChange={(e) =>
                     handleSaveConfig({
                       ...config,
-                      replay_buffer_seconds: Math.max(10, Number(e.target.value) || 120),
+                      replay_buffer_seconds: Math.max(60, Math.min(3600, (Number(e.target.value) || 2) * 60)),
                     })
                   }
                 />
+              </div>
+              <div className="storage-estimate" aria-live="polite">
+                <div className="storage-estimate-title">Estimated storage at current settings</div>
+                <div className="storage-estimate-grid">
+                  <div>
+                    <span>Rolling video</span>
+                    <strong>~{fmtSize(estimatedReplayVideoBytes)}</strong>
+                  </div>
+                  <div>
+                    <span>Rolling audio</span>
+                    <strong>up to ~{fmtSize(estimatedReplayAudioBytes)}</strong>
+                  </div>
+                  <div className="storage-estimate-total">
+                    <span>Replay buffer total</span>
+                    <strong>~{fmtSize(estimatedReplayVideoBytes + estimatedReplayAudioBytes)}</strong>
+                  </div>
+                  <div>
+                    <span>Full-session recording</span>
+                    <strong>~{fmtSize(estimatedFullSessionBytesPerHour)} / hour</strong>
+                  </div>
+                </div>
+                <small>
+                  Based on {config.bitrate_kbps.toLocaleString()} kbps video and three 48 kHz stereo PCM audio tracks.
+                  Missing Game or Discord audio uses less space; actual video size varies with encoder output.
+                </small>
               </div>
               <div className="control-row">
                 <div className="control-label">

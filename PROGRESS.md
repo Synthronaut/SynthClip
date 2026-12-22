@@ -68,6 +68,7 @@ All core modules are now built and compiled in release mode:
   - Zero-virtual-cable desktop/Discord loopback (`eRender` + `AUDCLNT_STREAMFLAGS_LOOPBACK`) and independent microphone capture (`eCapture`) respecting live `Alt + Num 4` mic mute.
   - The initial implementation muxed Game and Discord together on Track 1; that did not meet the design requirement and is superseded by independent process-loopback tracks for Game and Discord, plus a separate microphone track when those sources are available. The demo clip has separate Game, Discord, and Microphone streams.
   - `Alt + Num 5` (*Save Discord*) exports rolling desktop + mic audio straight to `D:\SynthClip\clips\voice_<timestamp>\voice_<timestamp>.mp3`.
+
 - **Dynamic System Tray Icon** ([tray.rs](crates/synthclip-daemon/src/tray.rs)): swaps between coral (recording), amber (privacy shield paused), and slate (mic muted).
 - **Automatic Game Detection & Real Artwork** (`ui/src-tauri/src/main.rs`, `ui/public/covers/`):
   - Auto-scans on app startup (no manual Scan button), parses Steam `appmanifest_*.acf` (fixing `Dota 2` and filtering overlays/redistributables), detects `Escape from Tarkov`, `Escape from Tarkov: Arena`, `Star Citizen`, and `RuneClash`.
@@ -91,3 +92,9 @@ All core modules are now built and compiled in release mode:
   - Independent Track Mixer in **Clip Editor → Audio** for every track in `meta.tracks` (Volume `0–200%`, Mute toggle, selected timeline ranges with silence/beep/quack replacement, and editable range boundaries), backed by FFmpeg multi-stream `filter_complex` mixing (`count_audio_streams` + `enable='between(t,s,e)'`).
   - **Auto Low-Light Boost** (`analyze_clip_brightness` via FFmpeg `signalstats` `YAVG`) with reduced gentle starting values, lighter Night Boost and Ultra Dark presets, and a resettable live Gamma slider (`0.50–2.50`) with an SVG `<feComponentTransfer>` real-time preview. Source/look comparison is hidden until a visual edit is active and the preview divider is draggable.
   - Added global **Auto Low-Light Filter** toggle in **Settings**.
+
+### Replay Buffer Storage Correction
+- The design specifies NVMe-backed rolling capture. Video was already disk-buffered, but replay audio had been held in three in-memory PCM rings and capped at 600 seconds.
+- Replaced the audio replay rings with rotating, bounded PCM chunks under `<buffer_dir>\audio_ring\{game,discord,microphone}`. Replay audio is written to the configured buffer drive and pruned to the configured window; Settings now exposes 1–60 minutes.
+- Settings now recalculates rolling video, maximum three-track PCM audio, total replay-buffer, and per-hour full-session storage estimates from the current bitrate and replay-window values. The editor’s export estimate follows trim duration and playback speed.
+- These rolling audio chunks are PCM, not the Opus-compressed 60-minute Discord/Mic ring described in the target architecture. Compression and always-on voice-only capture remain separate work; this change corrects replay storage and removes the unrelated 10-minute UI limit.

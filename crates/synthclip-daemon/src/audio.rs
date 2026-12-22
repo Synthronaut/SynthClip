@@ -2,27 +2,27 @@
 //! - Loopback capture of default render device (Game + Discord)
 //! - Microphone capture (respects live `mic_muted` flag from `Alt + Num 4`)
 //!
-//! Stores rolling `48 kHz` 16-bit stereo PCM chunks in bounded RAM rings and
-//! exports clean WAV files for FFmpeg multi-track muxing into saved `.mp4` clips.
+//! Stores rolling `48 kHz` 16-bit stereo PCM chunks on the configured NVMe ring
+//! and exports trailing WAV files for FFmpeg multi-track muxing into saved clips.
 
 use anyhow::{Context, Result};
 use std::collections::VecDeque;
-use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::mem::{size_of, ManuallyDrop};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tracing::{info, warn};
 use windows::Win32::Media::Audio::*;
+use windows::Win32::System::Com::StructuredStorage::{
+    PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
+};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, BLOB, CLSCTX_ALL,
     COINIT_MULTITHREADED,
-};
-use windows::Win32::System::Com::StructuredStorage::{
-    PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
 };
 use windows::Win32::System::Variant::VT_BLOB;
 
@@ -31,84 +31,244 @@ const TARGET_CHANNELS: u16 = 2;
 const BYTES_PER_FRAME: usize = 4; // 16-bit stereo (2 channels * 2 bytes)
 
 pub struct PcmRing {
-    buf: VecDeque<u8>,
+    directory: PathBuf,
+    chunks: VecDeque<(PathBuf, usize)>,
+    writer: Option<BufWriter<File>>,
+    active_path: PathBuf,
+    active_bytes: usize,
+    next_chunk: u64,
+    total_bytes: usize,
     max_bytes: usize,
+    chunk_bytes: usize,
     sample_rate: u32,
-    channels: u16,
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionAudioPaths {
+    pub game: PathBuf,
+    pub discord: PathBuf,
+    pub microphone: PathBuf,
+    pub directory: PathBuf,
+}
+
+struct SessionWav {
+    path: PathBuf,
+    writer: BufWriter<File>,
+    data_len: u64,
+}
+
+impl SessionWav {
+    fn create(path: PathBuf) -> Result<Self> {
+        let mut writer = BufWriter::new(File::create(&path)?);
+        write_wav_header(&mut writer, 0)?;
+        Ok(Self {
+            path,
+            writer,
+            data_len: 0,
+        })
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> Result<()> {
+        if !bytes.is_empty() {
+            self.writer.write_all(bytes)?;
+            self.data_len = self.data_len.saturating_add(bytes.len() as u64);
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<PathBuf> {
+        if self.data_len > u32::MAX as u64 - 36 {
+            anyhow::bail!("Manual session audio exceeded the WAV size limit");
+        }
+        self.writer.flush()?;
+        let file = self.writer.get_mut();
+        file.seek(SeekFrom::Start(4))?;
+        file.write_all(&(36u32 + self.data_len as u32).to_le_bytes())?;
+        file.seek(SeekFrom::Start(40))?;
+        file.write_all(&(self.data_len as u32).to_le_bytes())?;
+        file.sync_all()?;
+        Ok(self.path)
+    }
+}
+
+struct SessionAudioCapture {
+    paths: SessionAudioPaths,
+    writers: [SessionWav; 3],
+}
+
+impl SessionAudioCapture {
+    fn create(directory: PathBuf) -> Result<Self> {
+        fs::create_dir_all(&directory)?;
+        let paths = SessionAudioPaths {
+            game: directory.join("game.wav"),
+            discord: directory.join("discord.wav"),
+            microphone: directory.join("microphone.wav"),
+            directory,
+        };
+        let writers = [
+            SessionWav::create(paths.game.clone())?,
+            SessionWav::create(paths.discord.clone())?,
+            SessionWav::create(paths.microphone.clone())?,
+        ];
+        Ok(Self { paths, writers })
+    }
+
+    fn finish(self) -> Result<SessionAudioPaths> {
+        for writer in self.writers {
+            writer.finish()?;
+        }
+        Ok(self.paths)
+    }
+}
+
+fn append_session_audio(
+    session: &Arc<Mutex<Option<SessionAudioCapture>>>,
+    track_index: usize,
+    bytes: &[u8],
+) {
+    if let Ok(mut guard) = session.lock() {
+        if let Some(active) = guard.as_mut() {
+            if let Some(writer) = active.writers.get_mut(track_index) {
+                if let Err(error) = writer.append(bytes) {
+                    warn!("Full-session audio write failed: {error}");
+                }
+            }
+        }
+    }
+}
+
+fn write_wav_header(writer: &mut impl Write, data_len: u32) -> Result<()> {
+    writer.write_all(b"RIFF")?;
+    writer.write_all(&(36u32.saturating_add(data_len)).to_le_bytes())?;
+    writer.write_all(b"WAVEfmt ")?;
+    writer.write_all(&16u32.to_le_bytes())?;
+    writer.write_all(&1u16.to_le_bytes())?;
+    writer.write_all(&TARGET_CHANNELS.to_le_bytes())?;
+    writer.write_all(&TARGET_RATE.to_le_bytes())?;
+    writer.write_all(&(TARGET_RATE * TARGET_CHANNELS as u32 * 2).to_le_bytes())?;
+    writer.write_all(&(TARGET_CHANNELS * 2).to_le_bytes())?;
+    writer.write_all(&16u16.to_le_bytes())?;
+    writer.write_all(b"data")?;
+    writer.write_all(&data_len.to_le_bytes())?;
+    Ok(())
 }
 
 impl PcmRing {
-    pub fn new(seconds: u32) -> Self {
-        let max_bytes =
-            (seconds.max(10) as usize) * (TARGET_RATE as usize) * BYTES_PER_FRAME;
-        Self {
-            buf: VecDeque::with_capacity(max_bytes.min(32 * 1024 * 1024)),
-            max_bytes,
-            sample_rate: TARGET_RATE,
-            channels: TARGET_CHANNELS,
+    pub fn new(seconds: u32, directory: PathBuf) -> Result<Self> {
+        fs::create_dir_all(&directory)?;
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            if entry.path().extension().is_some_and(|ext| ext == "pcm") {
+                fs::remove_file(entry.path())?;
+            }
         }
+        let active_path = directory.join("active.pcm");
+        let writer = BufWriter::with_capacity(256 * 1024, File::create(&active_path)?);
+        let mut ring = Self {
+            directory,
+            chunks: VecDeque::new(),
+            writer: Some(writer),
+            active_path,
+            active_bytes: 0,
+            next_chunk: 0,
+            total_bytes: 0,
+            max_bytes: 0,
+            chunk_bytes: 5 * TARGET_RATE as usize * BYTES_PER_FRAME,
+            sample_rate: TARGET_RATE,
+        };
+        ring.resize(seconds);
+        Ok(ring)
     }
 
-    pub fn push_bytes(&mut self, data: &[u8]) {
+    pub fn push_bytes(&mut self, data: &[u8]) -> Result<()> {
         if data.is_empty() {
-            return;
+            return Ok(());
         }
-        let overflow = (self.buf.len() + data.len()).saturating_sub(self.max_bytes);
-        if overflow > 0 {
-            let drain_n = overflow.min(self.buf.len());
-            self.buf.drain(..drain_n);
+        let mut offset = 0;
+        while offset < data.len() {
+            if self.active_bytes >= self.chunk_bytes {
+                self.rotate_chunk()?;
+            }
+            let take = (self.chunk_bytes - self.active_bytes).min(data.len() - offset);
+            self.writer
+                .as_mut()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Audio ring writer is unavailable after a disk error")
+                })?
+                .write_all(&data[offset..offset + take])?;
+            self.active_bytes += take;
+            self.total_bytes += take;
+            offset += take;
         }
-        self.buf.extend(data.iter().copied());
+        Ok(())
+    }
+
+    pub fn resize(&mut self, seconds: u32) {
+        self.max_bytes = (seconds.max(1) as usize) * TARGET_RATE as usize * BYTES_PER_FRAME;
+        self.prune_old_chunks();
     }
 
     /// Writes the trailing `duration_seconds` as a standard 16-bit stereo WAV file.
-    pub fn dump_wav(&self, path: &Path, duration_seconds: f64) -> Result<bool> {
-        let want_bytes = ((duration_seconds.max(1.0) * (self.sample_rate as f64)) as usize)
-            * BYTES_PER_FRAME;
-        let available = self.buf.len();
+    pub fn dump_wav(&mut self, path: &Path, duration_seconds: f64) -> Result<bool> {
+        let want_bytes =
+            ((duration_seconds.max(1.0) * (self.sample_rate as f64)) as usize) * BYTES_PER_FRAME;
+        self.writer
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("Audio ring writer is unavailable after a disk error"))?
+            .flush()?;
+        let available = self.total_bytes;
         if available < self.sample_rate as usize * BYTES_PER_FRAME / 4 {
             return Ok(false);
         }
         let take = available.min(want_bytes) & !3; // keep frame alignment
-        let start = available - take;
+        let mut skip = available - take;
 
         let mut writer = BufWriter::new(File::create(path)?);
-        let byte_rate = self.sample_rate * (self.channels as u32) * 2;
-        let block_align = self.channels * 2;
         let data_len = take as u32;
-        let riff_len = 36u32.saturating_add(data_len);
-
-        writer.write_all(b"RIFF")?;
-        writer.write_all(&riff_len.to_le_bytes())?;
-        writer.write_all(b"WAVE")?;
-        writer.write_all(b"fmt ")?;
-        writer.write_all(&16u32.to_le_bytes())?;
-        writer.write_all(&1u16.to_le_bytes())?; // PCM
-        writer.write_all(&self.channels.to_le_bytes())?;
-        writer.write_all(&self.sample_rate.to_le_bytes())?;
-        writer.write_all(&byte_rate.to_le_bytes())?;
-        writer.write_all(&block_align.to_le_bytes())?;
-        writer.write_all(&16u16.to_le_bytes())?;
-        writer.write_all(b"data")?;
-        writer.write_all(&data_len.to_le_bytes())?;
-
-        let (s1, s2) = self.buf.as_slices();
-        let combined = if start < s1.len() {
-            let p1 = &s1[start..];
-            writer.write_all(p1)?;
-            let rem = take.saturating_sub(p1.len());
-            if rem > 0 {
-                writer.write_all(&s2[..rem.min(s2.len())])?;
+        write_wav_header(&mut writer, data_len)?;
+        for (chunk_path, chunk_len) in self
+            .chunks
+            .iter()
+            .map(|chunk| (&chunk.0, &chunk.1))
+            .chain(std::iter::once((&self.active_path, &self.active_bytes)))
+        {
+            if skip >= *chunk_len {
+                skip -= *chunk_len;
+                continue;
             }
-            p1.len() + rem
-        } else {
-            let s2_start = start - s1.len();
-            let p2 = &s2[s2_start..s2_start + take.min(s2.len() - s2_start)];
-            writer.write_all(p2)?;
-            p2.len()
-        };
+            let chunk = File::open(chunk_path)?;
+            std::io::copy(&mut chunk.take((*chunk_len - skip) as u64), &mut writer)?;
+            skip = 0;
+        }
         writer.flush()?;
-        Ok(combined > 0)
+        Ok(take > 0)
+    }
+
+    fn rotate_chunk(&mut self) -> Result<()> {
+        if let Some(mut writer) = self.writer.take() {
+            writer.flush()?;
+        }
+        let closed_path = self.directory.join(format!("{:016}.pcm", self.next_chunk));
+        self.next_chunk += 1;
+        fs::rename(&self.active_path, &closed_path)?;
+        self.chunks.push_back((closed_path, self.active_bytes));
+        self.active_bytes = 0;
+        self.active_path = self.directory.join("active.pcm");
+        self.writer = Some(BufWriter::with_capacity(
+            256 * 1024,
+            File::create(&self.active_path)?,
+        ));
+        self.prune_old_chunks();
+        Ok(())
+    }
+
+    fn prune_old_chunks(&mut self) {
+        while self.total_bytes > self.max_bytes && !self.chunks.is_empty() {
+            if let Some((path, size)) = self.chunks.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(size);
+                let _ = fs::remove_file(path);
+            }
+        }
     }
 }
 
@@ -116,35 +276,43 @@ pub struct AudioCaptureManager {
     pub game_ring: Arc<Mutex<PcmRing>>,
     pub discord_ring: Arc<Mutex<PcmRing>>,
     pub mic_ring: Arc<Mutex<PcmRing>>,
-    pub mic_muted: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
+    session: Arc<Mutex<Option<SessionAudioCapture>>>,
     handles: Vec<JoinHandle<()>>,
 }
 
 impl AudioCaptureManager {
     pub fn start(
         buffer_seconds: u32,
+        buffer_dir: PathBuf,
         mic_muted: Arc<AtomicBool>,
         game_pid: Arc<AtomicU32>,
         discord_pid: Arc<AtomicU32>,
-    ) -> Self {
-        // Keep desktop & mic rings aligned with the replay window (capped at 10 min in RAM).
-        let ring_s = buffer_seconds.clamp(15, 600);
-        let game_ring = Arc::new(Mutex::new(PcmRing::new(ring_s)));
-        let discord_ring = Arc::new(Mutex::new(PcmRing::new(ring_s)));
-        let mic_ring = Arc::new(Mutex::new(PcmRing::new(ring_s)));
+    ) -> Result<Self> {
+        let ring_s = buffer_seconds.clamp(1, 3600);
+        let game_ring = Arc::new(Mutex::new(PcmRing::new(ring_s, buffer_dir.join("game"))?));
+        let discord_ring = Arc::new(Mutex::new(PcmRing::new(
+            ring_s,
+            buffer_dir.join("discord"),
+        )?));
+        let mic_ring = Arc::new(Mutex::new(PcmRing::new(
+            ring_s,
+            buffer_dir.join("microphone"),
+        )?));
         let running = Arc::new(AtomicBool::new(true));
+        let session = Arc::new(Mutex::new(None));
 
         let mut handles = Vec::new();
         {
             let r = running.clone();
             let ring = game_ring.clone();
             let pid = game_pid.clone();
+            let session = session.clone();
             handles.push(
                 thread::Builder::new()
                     .name("synthclip-audio-game".to_string())
                     .spawn(move || {
-                        process_capture_loop("Game", pid, r, ring);
+                        process_capture_loop("Game", pid, r, ring, session, 0);
                     })
                     .expect("spawn game audio thread"),
             );
@@ -153,11 +321,12 @@ impl AudioCaptureManager {
             let r = running.clone();
             let ring = discord_ring.clone();
             let pid = discord_pid.clone();
+            let session = session.clone();
             handles.push(
                 thread::Builder::new()
                     .name("synthclip-audio-discord".to_string())
                     .spawn(move || {
-                        process_capture_loop("Discord", pid, r, ring);
+                        process_capture_loop("Discord", pid, r, ring, session, 1);
                     })
                     .expect("spawn Discord audio thread"),
             );
@@ -166,11 +335,12 @@ impl AudioCaptureManager {
             let r = running.clone();
             let ring = mic_ring.clone();
             let muted = mic_muted.clone();
+            let session = session.clone();
             handles.push(
                 thread::Builder::new()
                     .name("synthclip-audio-mic".to_string())
                     .spawn(move || {
-                        if let Err(e) = capture_loop(eCapture, false, r, ring, muted) {
+                        if let Err(e) = capture_loop(eCapture, false, r, ring, muted, session, 2) {
                             warn!("WASAPI microphone capture stopped: {e}");
                         }
                     })
@@ -178,14 +348,14 @@ impl AudioCaptureManager {
             );
         }
 
-        Self {
+        Ok(Self {
             game_ring,
             discord_ring,
             mic_ring,
-            mic_muted,
             running,
+            session,
             handles,
-        }
+        })
     }
 
     pub fn dump_tracks(
@@ -199,21 +369,51 @@ impl AudioCaptureManager {
             .game_ring
             .lock()
             .ok()
-            .and_then(|r| r.dump_wav(game_wav, duration_s).ok())
+            .and_then(|mut r| r.dump_wav(game_wav, duration_s).ok())
             .unwrap_or(false);
         let has_discord = self
             .discord_ring
             .lock()
             .ok()
-            .and_then(|r| r.dump_wav(discord_wav, duration_s).ok())
+            .and_then(|mut r| r.dump_wav(discord_wav, duration_s).ok())
             .unwrap_or(false);
         let has_mic = self
             .mic_ring
             .lock()
             .ok()
-            .and_then(|r| r.dump_wav(mic_wav, duration_s).ok())
+            .and_then(|mut r| r.dump_wav(mic_wav, duration_s).ok())
             .unwrap_or(false);
         (has_game, has_discord, has_mic)
+    }
+
+    pub fn resize_buffers(&self, seconds: u32) {
+        for ring in [&self.game_ring, &self.discord_ring, &self.mic_ring] {
+            if let Ok(mut ring) = ring.lock() {
+                ring.resize(seconds.clamp(1, 3600));
+            }
+        }
+    }
+
+    pub fn start_manual_session(&self, directory: PathBuf) -> Result<()> {
+        let session = SessionAudioCapture::create(directory)?;
+        let mut guard = self
+            .session
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Audio session lock poisoned"))?;
+        if guard.is_some() {
+            anyhow::bail!("A full-session recording is already active");
+        }
+        *guard = Some(session);
+        Ok(())
+    }
+
+    pub fn finish_manual_session(&self) -> Result<Option<SessionAudioPaths>> {
+        let session = self
+            .session
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Audio session lock poisoned"))?
+            .take();
+        session.map(SessionAudioCapture::finish).transpose()
     }
 
     pub fn stop(&mut self) {
@@ -302,7 +502,9 @@ fn open_process_loopback_client(process_id: u32) -> Result<IAudioClient> {
                 Anonymous: PROPVARIANT_0_0_0 {
                     blob: BLOB {
                         cbSize: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
-                        pBlobData: (&activation as *const AUDIOCLIENT_ACTIVATION_PARAMS).cast_mut().cast(),
+                        pBlobData: (&activation as *const AUDIOCLIENT_ACTIVATION_PARAMS)
+                            .cast_mut()
+                            .cast(),
                     },
                 },
             }),
@@ -318,6 +520,8 @@ fn process_capture_loop(
     pid_ref: Arc<AtomicU32>,
     running: Arc<AtomicBool>,
     ring: Arc<Mutex<PcmRing>>,
+    session: Arc<Mutex<Option<SessionAudioCapture>>>,
+    track_index: usize,
 ) {
     while running.load(Ordering::Relaxed) {
         let pid = pid_ref.load(Ordering::Relaxed);
@@ -326,7 +530,16 @@ fn process_capture_loop(
             continue;
         }
         match open_process_loopback_client(pid).and_then(|client| {
-            capture_client_loop(client, running.clone(), ring.clone(), pid_ref.clone(), pid, label)
+            capture_client_loop(
+                client,
+                running.clone(),
+                ring.clone(),
+                pid_ref.clone(),
+                pid,
+                label,
+                session.clone(),
+                track_index,
+            )
         }) {
             Ok(()) => {}
             Err(e) => warn!("WASAPI {label} process loopback stopped: {e}"),
@@ -342,14 +555,17 @@ fn capture_client_loop(
     pid_ref: Arc<AtomicU32>,
     target_pid: u32,
     label: &'static str,
+    session: Arc<Mutex<Option<SessionAudioCapture>>>,
+    track_index: usize,
 ) -> Result<()> {
     unsafe {
-        let pwfx = client.GetMixFormat().context("IAudioClient::GetMixFormat")?;
+        let pwfx = client
+            .GetMixFormat()
+            .context("IAudioClient::GetMixFormat")?;
         let fmt = *pwfx;
         let channels = fmt.nChannels as usize;
         let bits = fmt.wBitsPerSample;
-        let is_float = fmt.wFormatTag == 3
-            || (fmt.wFormatTag == 0xFFFE && bits == 32);
+        let is_float = fmt.wFormatTag == 3 || (fmt.wFormatTag == 0xFFFE && bits == 32);
         client
             .Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
@@ -364,7 +580,9 @@ fn capture_client_loop(
             .GetService()
             .context("GetService(IAudioCaptureClient)")?;
         CoTaskMemFree(Some(pwfx as *const _));
-        client.Start().context("IAudioClient::Start(process loopback)")?;
+        client
+            .Start()
+            .context("IAudioClient::Start(process loopback)")?;
         info!("WASAPI {label} process loopback active (pid={target_pid}, {channels}ch, {bits}-bit, float={is_float})");
 
         let mut scratch = Vec::with_capacity(16 * 1024);
@@ -384,17 +602,30 @@ fn capture_client_loop(
                 {
                     let n = num_frames as usize;
                     if n > 0 {
-                        if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null() {
+                        if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
+                            || data_ptr.is_null()
+                        {
                             scratch.clear();
                             scratch.resize(n * BYTES_PER_FRAME, 0);
                         } else {
                             let byte_count = n * channels * (bits / 8) as usize;
                             let raw = std::slice::from_raw_parts(data_ptr, byte_count);
-                            convert_to_s16_stereo(raw, n, channels, bits, is_float, false, &mut scratch);
+                            convert_to_s16_stereo(
+                                raw,
+                                n,
+                                channels,
+                                bits,
+                                is_float,
+                                false,
+                                &mut scratch,
+                            );
                         }
                         if let Ok(mut guard) = ring.lock() {
-                            guard.push_bytes(&scratch);
+                            if let Err(error) = guard.push_bytes(&scratch) {
+                                warn!("WASAPI {label} audio ring write failed: {error}");
+                            }
                         }
+                        append_session_audio(&session, track_index, &scratch);
                     }
                     let _ = capture_client.ReleaseBuffer(num_frames);
                 }
@@ -412,6 +643,8 @@ fn capture_loop(
     running: Arc<AtomicBool>,
     ring: Arc<Mutex<PcmRing>>,
     muted: Arc<AtomicBool>,
+    session: Arc<Mutex<Option<SessionAudioCapture>>>,
+    track_index: usize,
 ) -> Result<()> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -448,8 +681,9 @@ fn capture_loop(
                     None,
                 )
                 .context("IAudioClient::Initialize")?;
-            let capture_client: IAudioCaptureClient =
-                client.GetService().context("GetService(IAudioCaptureClient)")?;
+            let capture_client: IAudioCaptureClient = client
+                .GetService()
+                .context("GetService(IAudioCaptureClient)")?;
             CoTaskMemFree(Some(pwfx as *const _));
 
             client.Start().context("IAudioClient::Start")?;
@@ -458,7 +692,10 @@ fn capture_loop(
             } else {
                 "WASAPI Microphone"
             };
-            info!("{label} active ({}ch, {bits}-bit, float={is_float})", channels);
+            info!(
+                "{label} active ({}ch, {bits}-bit, float={is_float})",
+                channels
+            );
 
             let mut scratch = Vec::with_capacity(16 * 1024);
             while running.load(Ordering::Relaxed) {
@@ -496,8 +733,11 @@ fn capture_loop(
                                 );
                             }
                             if let Ok(mut guard) = ring.lock() {
-                                guard.push_bytes(&scratch);
+                                if let Err(error) = guard.push_bytes(&scratch) {
+                                    warn!("WASAPI audio ring write failed: {error}");
+                                }
                             }
+                            append_session_audio(&session, track_index, &scratch);
                         }
                         let _ = capture_client.ReleaseBuffer(num_frames);
                     }

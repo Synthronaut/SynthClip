@@ -48,6 +48,11 @@ function fmtTime(sec: number): string {
   return `${mins}:${rem.toString().padStart(2, "0")}.${tenths}`;
 }
 
+function fmtSize(bytes: number): string {
+  const mb = Math.max(0, bytes) / (1024 * 1024);
+  return mb >= 1024 ? `${(mb / 1024).toFixed(2)} GB` : `${mb.toFixed(1)} MB`;
+}
+
 export default function ClipEditor({
   clip,
   initialTime = 0,
@@ -141,6 +146,7 @@ export default function ClipEditor({
 
   const selectedDuration = Math.max(0.1, trimEnd - trimStart);
   const exportedDuration = selectedDuration / speed;
+  const estimatedExportBytes = clip.meta.total_bytes * (exportedDuration / Math.max(1, duration));
 
   const laneIsVisible = (key: string) => visibleLanes[key] !== false;
   const toggleLane = (key: string) => setVisibleLanes((prev) => ({ ...prev, [key]: !laneIsVisible(key) }));
@@ -576,7 +582,10 @@ export default function ClipEditor({
               {clip.meta.game || clip.meta.id}
             </div>
             <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-              {timeRange.dateLabel} · {timeRange.rangeLabel} · Selected {selectedDuration.toFixed(1)}s → Export {exportedDuration.toFixed(1)}s
+              {timeRange.dateLabel} · {timeRange.rangeLabel} · Selected {selectedDuration.toFixed(1)}s → Export {exportedDuration.toFixed(1)}s · Est. {fmtSize(estimatedExportBytes)}
+            </div>
+            <div style={{ fontSize: 10.5, color: "var(--text-muted)", marginTop: 2 }}>
+              Export size estimate uses the source clip’s average size per second; visual effects and audio changes can shift it.
             </div>
           </div>
         </div>
@@ -828,6 +837,7 @@ export default function ClipEditor({
                           onPointerDown={(e) => {
                             e.preventDefault();
                             e.stopPropagation();
+                            e.currentTarget.focus();
                             const trackRect = e.currentTarget.parentElement!.getBoundingClientRect();
                             const edge = (e.target as HTMLElement).closest<HTMLElement>("[data-edge]")?.dataset.edge;
                             setAudioRangeDrag({
