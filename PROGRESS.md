@@ -111,18 +111,22 @@ All core modules are now built and compiled in release mode:
 - Telemetry now calls the recorded metric **encoder latency**. The UI no longer presents encoder call duration as game frame time or auto-tags it as an in-game stutter. ETW game frame-time collection remains unimplemented.
 - The game browser no longer puts unassociated clips in every game collection. The global Auto Low-Light setting now runs the editor’s brightness analysis when a clip is opened.
 - Encoder setting saves now tell the user when a recorder restart is required. Daemon discovery no longer depends on a hardcoded user checkout path.
+- UI clip operations now restrict editing, telemetry reads, playback, and deletion to valid clip folders in the configured library. Permanent deletion requires confirmation; opening files and links no longer passes user-controlled strings through `cmd.exe`.
 
 ### Verification
 - `cargo check --workspace` — passed.
-- `cargo test --workspace` — passed (1 existing NVENC ABI-layout test; no new automated test coverage was added).
+- `cargo test --workspace` — passed (NVENC ABI layout and Opus ring compression/export tests).
+- `cargo clippy --workspace --all-targets -- -D warnings` — passed.
+- `cargo test --manifest-path ui/src-tauri/Cargo.toml` — passed (clip path boundary test).
+- `cargo clippy --manifest-path ui/src-tauri/Cargo.toml --all-targets -- -D warnings` — passed.
 - `npm run build` — passed.
 - `npm run tauri build` — passed to an isolated target at `target/verify-ui/release/synthclip-ui.exe`. The normal release executable was already running and was left open.
 - The UI and CLI were not used to upload a clip to Fireshare because no upload token is configured in the repository. Oracle public root was reachable with HTTP 200; this does not verify token upload or Discord playback.
 
 ### Remaining acceptance gates
 - Run the gameplay performance benchmark in Star Citizen and Tarkov. The target FPS/VRAM criteria have not been measured in this pass.
-- Implement and measure the Opus voice ring to replace high-volume PCM storage.
-- Add ETW game frame-time collection, audio-level peak timestamps for CLI inspection, and complete end-to-end Fireshare upload/share verification with a configured token.
+- Add ETW game frame-time collection and audio-level peak timestamps for CLI inspection.
+- Complete end-to-end Fireshare upload/share verification with a configured token.
 - Steam game profiles without executable names still rely on foreground title matching. Process-path based identification and packaging the daemon beside a distributable UI installer remain unfinished.
 - No Pira integration exists in this repository; the user confirmed they do not know what Pira is, so Oracle Fireshare remains the only server integration.
 - The available `sample_star_citizen` metadata identifies its Game audio as generated ambience and its microphone lane as silent. It is an editor/demo fixture, not a real gameplay/audio validation clip; its synthetic VRAM timeline is also not benchmark evidence.

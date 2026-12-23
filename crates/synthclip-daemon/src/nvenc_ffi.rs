@@ -77,6 +77,7 @@ pub const HEVC_BF_REPEAT_SPSPPS: u32 = 1 << 7;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(clippy::upper_case_acronyms)]
 pub struct GUID {
     pub data1: u32,
     pub data2: u16,
@@ -342,7 +343,10 @@ pub fn write_guid(buf: &mut [u8], off: usize, g: GUID) {
 #[inline]
 pub unsafe fn fn_at<T: Copy>(table: &NV_ENCODE_API_FUNCTION_LIST, off: usize) -> T {
     let raw_ptr = usize::from_ne_bytes(table.raw[off..off + 8].try_into().unwrap());
-    assert!(raw_ptr != 0, "NVENC function pointer at offset {off} is NULL");
+    assert!(
+        raw_ptr != 0,
+        "NVENC function pointer at offset {off} is NULL"
+    );
     std::mem::transmute_copy(&raw_ptr)
 }
 

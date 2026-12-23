@@ -41,6 +41,7 @@ pub struct NvencEncoder {
 unsafe impl Send for NvencEncoder {}
 
 impl NvencEncoder {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &ID3D11Device,
         input_texture: ID3D11Texture2D,
@@ -93,7 +94,11 @@ impl NvencEncoder {
 
         // Open encode session bound directly to our D3D11 device (zero-copy).
         let mut session_params = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS::default();
-        write_u32(&mut session_params.raw, 0, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER);
+        write_u32(
+            &mut session_params.raw,
+            0,
+            NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER,
+        );
         write_u32(&mut session_params.raw, 4, NV_ENC_DEVICE_TYPE_DIRECTX);
         write_ptr(&mut session_params.raw, 8, device.as_raw());
         write_u32(&mut session_params.raw, 24, NVENCAPI_VERSION);
@@ -160,7 +165,8 @@ impl NvencEncoder {
             let max_bps = avg_bps;
             let vbv_bits = avg_bps; // 1-second VBV buffer for clean quality without spikes
             write_u32(&mut enc_cfg.raw, rc_off, NV_ENC_CONFIG_VER); // unused; keep driver version below
-            enc_cfg.raw[rc_off..rc_off + 4].copy_from_slice(&preset_cfg.raw[8 + rc_off..8 + rc_off + 4]);
+            enc_cfg.raw[rc_off..rc_off + 4]
+                .copy_from_slice(&preset_cfg.raw[8 + rc_off..8 + rc_off + 4]);
             write_u32(&mut enc_cfg.raw, rc_off + 4, NV_ENC_PARAMS_RC_CBR);
             write_u32(&mut enc_cfg.raw, rc_off + 20, avg_bps);
             write_u32(&mut enc_cfg.raw, rc_off + 24, max_bps);
@@ -253,7 +259,9 @@ impl NvencEncoder {
                     let destroy_bs: PfnDestroyBitstreamBuffer =
                         fn_at(&fns, FN_OFF_DESTROY_BITSTREAM_BUFFER);
                     let _ = destroy_bs(encoder, bitstream_buf);
-                    bail!("nvEncRegisterResource (ID3D11Texture2D NV12) failed with status {status}");
+                    bail!(
+                        "nvEncRegisterResource (ID3D11Texture2D NV12) failed with status {status}"
+                    );
                 }
             }
             let registered_tex: *mut c_void = read_ptr(&reg.raw, 32);
@@ -378,7 +386,9 @@ impl NvencEncoder {
                 _frame_idx: frame_idx,
             })
         } else {
-            Err(anyhow::anyhow!("nvEncLockBitstream failed with status {lock_res}"))
+            Err(anyhow::anyhow!(
+                "nvEncLockBitstream failed with status {lock_res}"
+            ))
         };
 
         unsafe {

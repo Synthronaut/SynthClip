@@ -58,7 +58,11 @@ fn find_daemon_exe() -> Option<PathBuf> {
     let mut candidates = vec![current_dir.join("synthclip-daemon.exe")];
     let mut ancestor = Some(current_dir.as_path());
     while let Some(dir) = ancestor {
-        candidates.push(dir.join("target").join("release").join("synthclip-daemon.exe"));
+        candidates.push(
+            dir.join("target")
+                .join("release")
+                .join("synthclip-daemon.exe"),
+        );
         candidates.push(dir.join("synthclip-daemon.exe"));
         ancestor = dir.parent();
     }
@@ -119,7 +123,7 @@ fn analyze_telemetry(clip_dir: &Path, meta: &ClipMeta) -> (Vec<ClipMarker>, f64,
     let Ok(file) = File::open(clip_dir.join(tf)) else {
         return (tags, peak_vram, peak_temp, peak_encode_latency);
     };
-    for line in BufReader::new(file).lines().flatten() {
+    for line in BufReader::new(file).lines().map_while(|line| line.ok()) {
         if let Ok(s) = serde_json::from_str::<TelemetrySample>(&line) {
             peak_vram = peak_vram.max(s.vram_used_mb);
             peak_temp = peak_temp.max(s.gpu_temp_c);
@@ -280,7 +284,10 @@ fn recover_orphans_direct(config: &SynthClipConfig) -> Result<String, String> {
             }
             let meta = ClipMeta {
                 id: clip_id.clone(),
-                display_name: Some(format!("Crash Recovery · {}", Utc::now().format("%Y-%m-%d %H-%M-%S"))),
+                display_name: Some(format!(
+                    "Crash Recovery · {}",
+                    Utc::now().format("%Y-%m-%d %H-%M-%S")
+                )),
                 folder: "Crash Recovery".to_string(),
                 game: Some("Crash Recovery".to_string()),
                 created_at: Utc::now(),
@@ -326,16 +333,23 @@ fn list_clips() -> Vec<ClipEntry> {
     let mut clip_dirs = Vec::new();
     collect_clip_dirs(&config.clips_dir, 0, &mut clip_dirs);
     for dir in clip_dirs {
-        let Ok(files) = fs::read_dir(&dir) else { continue; };
+        let Ok(files) = fs::read_dir(&dir) else {
+            continue;
+        };
         for f in files.flatten() {
             let p = f.path();
-            if p.file_name().and_then(|x| x.to_str()).map(|x| x.ends_with(".meta.json")).unwrap_or(false) {
+            if p.file_name()
+                .and_then(|x| x.to_str())
+                .map(|x| x.ends_with(".meta.json"))
+                .unwrap_or(false)
+            {
                 if let Ok(text) = fs::read_to_string(&p) {
                     if let Ok(mut meta) = serde_json::from_str::<ClipMeta>(&text) {
                         // Backfill the user-facing library identity for clips created before
                         // rename/folder metadata existed. This keeps the library consistent
                         // without rewriting files during a read-only refresh.
-                        let game_label = meta.game.clone().unwrap_or_else(|| "Unsorted".to_string());
+                        let game_label =
+                            meta.game.clone().unwrap_or_else(|| "Unsorted".to_string());
                         if meta.display_name.is_none() {
                             meta.display_name = Some(format!(
                                 "{} · {}",
@@ -363,21 +377,31 @@ fn list_clips() -> Vec<ClipEntry> {
             }
         }
     }
-    entries.sort_by(|a, b| b.meta.created_at.cmp(&a.meta.created_at));
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.meta.created_at));
     entries
 }
 
 fn collect_clip_dirs(root: &Path, depth: u32, output: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(root) else { return; };
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_dir() { continue; }
+        if !path.is_dir() {
+            continue;
+        }
         let has_meta = fs::read_dir(&path)
             .ok()
             .into_iter()
             .flatten()
             .flatten()
-            .any(|file| file.path().file_name().and_then(|n| n.to_str()).map(|n| n.ends_with(".meta.json")).unwrap_or(false));
+            .any(|file| {
+                file.path()
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.ends_with(".meta.json"))
+                    .unwrap_or(false)
+            });
         if has_meta {
             output.push(path);
         } else if depth < 2 {
@@ -407,15 +431,22 @@ fn update_clip_metadata(
     display_name: String,
     folder: String,
 ) -> Result<String, String> {
-    let dir = PathBuf::from(&clip_dir);
+    let dir = validate_clip_directory(&clip_dir)?;
     let meta_path = fs::read_dir(&dir)
         .map_err(|e| format!("Failed to read clip folder: {e}"))?
         .flatten()
         .map(|e| e.path())
-        .find(|p| p.file_name().and_then(|n| n.to_str()).map(|n| n.ends_with(".meta.json")).unwrap_or(false))
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.ends_with(".meta.json"))
+                .unwrap_or(false)
+        })
         .ok_or_else(|| "Clip metadata file not found".to_string())?;
-    let text = fs::read_to_string(&meta_path).map_err(|e| format!("Failed to read metadata: {e}"))?;
-    let mut meta: ClipMeta = serde_json::from_str(&text).map_err(|e| format!("Invalid clip metadata: {e}"))?;
+    let text =
+        fs::read_to_string(&meta_path).map_err(|e| format!("Failed to read metadata: {e}"))?;
+    let mut meta: ClipMeta =
+        serde_json::from_str(&text).map_err(|e| format!("Invalid clip metadata: {e}"))?;
     let fallback = meta.game.clone().unwrap_or_else(|| "Unsorted".to_string());
     let name = display_name.trim();
     if name.is_empty() {
@@ -425,7 +456,8 @@ fn update_clip_metadata(
     meta.folder = normalize_library_folder(&folder, &fallback);
     fs::write(
         &meta_path,
-        serde_json::to_string_pretty(&meta).map_err(|e| format!("Failed to serialize metadata: {e}"))?,
+        serde_json::to_string_pretty(&meta)
+            .map_err(|e| format!("Failed to serialize metadata: {e}"))?,
     )
     .map_err(|e| format!("Failed to save clip metadata: {e}"))?;
     Ok(meta.display_name.unwrap_or_default())
@@ -433,13 +465,18 @@ fn update_clip_metadata(
 
 #[tauri::command]
 fn get_clip_telemetry(clip_dir: String, telemetry_file: String) -> Vec<TelemetrySample> {
-    let path = Path::new(&clip_dir).join(&telemetry_file);
+    let Ok(directory) = validate_clip_directory(&clip_dir) else {
+        return Vec::new();
+    };
+    let Ok(path) = validate_clip_file(&directory, &telemetry_file) else {
+        return Vec::new();
+    };
     let Ok(file) = File::open(path) else {
         return Vec::new();
     };
     BufReader::new(file)
         .lines()
-        .flatten()
+        .map_while(|line| line.ok())
         .filter_map(|line| serde_json::from_str::<TelemetrySample>(&line).ok())
         .collect()
 }
@@ -457,16 +494,28 @@ fn open_folder(path: String) -> Result<(), String> {
 #[tauri::command]
 fn open_game_clips(game: String) -> Result<(), String> {
     let config = SynthClipConfig::load_or_default(Some(&default_config_path())).unwrap_or_default();
-    let folder = game.trim().replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
-    let path = config.clips_dir.join(if folder.is_empty() { "Other Recordings" } else { folder.as_str() });
+    let folder = game
+        .trim()
+        .replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
+    let path = config.clips_dir.join(if folder.is_empty() {
+        "Other Recordings"
+    } else {
+        folder.as_str()
+    });
     open_folder(path.to_string_lossy().to_string())
 }
 
 #[tauri::command]
 fn open_clip_file(path: String) -> Result<(), String> {
-    Command::new("cmd.exe")
-        .args(["/C", "start", "", &path])
-        .creation_flags(CREATE_NO_WINDOW)
+    let config = SynthClipConfig::load_or_default(Some(&default_config_path())).unwrap_or_default();
+    let root = fs::canonicalize(&config.clips_dir)
+        .map_err(|e| format!("Could not resolve clips directory: {e}"))?;
+    let clip = fs::canonicalize(path).map_err(|e| format!("Could not resolve clip file: {e}"))?;
+    if !clip.starts_with(&root) || !clip.is_file() {
+        return Err("Clip file must be inside the configured clips directory".to_string());
+    }
+    Command::new("explorer.exe")
+        .arg(clip)
         .spawn()
         .map_err(|e| format!("Failed to open clip: {e}"))?;
     Ok(())
@@ -475,10 +524,53 @@ fn open_clip_file(path: String) -> Result<(), String> {
 #[tauri::command]
 fn delete_clip(clip_dir: String) -> Result<(), String> {
     let p = PathBuf::from(&clip_dir);
-    if p.exists() && p.is_dir() {
-        fs::remove_dir_all(&p).map_err(|e| format!("Failed to delete clip: {e}"))?;
+    if !p.exists() {
+        return Ok(());
     }
+    let p = validate_clip_directory(&clip_dir)?;
+    fs::remove_dir_all(&p).map_err(|e| format!("Failed to delete clip: {e}"))?;
     Ok(())
+}
+
+fn validate_clip_directory(clip_dir: &str) -> Result<PathBuf, String> {
+    let config = SynthClipConfig::load_or_default(Some(&default_config_path())).unwrap_or_default();
+    validate_clip_directory_under(&config.clips_dir, Path::new(clip_dir))
+}
+
+fn validate_clip_directory_under(root: &Path, candidate: &Path) -> Result<PathBuf, String> {
+    let root =
+        fs::canonicalize(root).map_err(|e| format!("Could not resolve clips directory: {e}"))?;
+    let directory = fs::canonicalize(candidate)
+        .map_err(|e| format!("Could not resolve clip directory: {e}"))?;
+    if directory == root || !directory.starts_with(&root) || !directory.is_dir() {
+        return Err("Clip directory must be a child of the configured clips directory".to_string());
+    }
+    let has_metadata = fs::read_dir(&directory)
+        .map_err(|e| format!("Could not inspect clip directory: {e}"))?
+        .flatten()
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.ends_with(".meta.json"))
+        });
+    if !has_metadata {
+        return Err("Directory does not contain SynthClip clip metadata".to_string());
+    }
+    Ok(directory)
+}
+
+fn validate_clip_file(clip_dir: &Path, file_name: &str) -> Result<PathBuf, String> {
+    let name = Path::new(file_name);
+    if name.file_name().and_then(|value| value.to_str()) != Some(file_name) {
+        return Err("Clip file name must not contain a path".to_string());
+    }
+    let path = fs::canonicalize(clip_dir.join(name))
+        .map_err(|e| format!("Could not resolve clip file: {e}"))?;
+    if !path.starts_with(clip_dir) || !path.is_file() {
+        return Err("Clip file must be inside its clip directory".to_string());
+    }
+    Ok(path)
 }
 
 #[derive(serde::Deserialize)]
@@ -496,6 +588,9 @@ struct TrackSetting {
     muted: bool,
     mute_ranges: Vec<TrackMuteRange>,
 }
+
+type AudioMuteRange = (f64, f64, Option<String>);
+type ActiveAudioTrack = (usize, f64, Vec<AudioMuteRange>);
 
 #[derive(serde::Deserialize)]
 struct EditClipOptions {
@@ -565,12 +660,13 @@ fn count_audio_streams(video_path: &Path) -> usize {
 }
 
 #[tauri::command]
-fn analyze_clip_brightness(clip_dir: String, video_file: String) -> Result<LowLightAnalysis, String> {
+fn analyze_clip_brightness(
+    clip_dir: String,
+    video_file: String,
+) -> Result<LowLightAnalysis, String> {
     let ffmpeg = find_ffmpeg().ok_or_else(|| "ffmpeg.exe not found".to_string())?;
-    let src = Path::new(&clip_dir).join(&video_file);
-    if !src.exists() {
-        return Err(format!("Clip not found: {}", src.display()));
-    }
+    let directory = validate_clip_directory(&clip_dir)?;
+    let src = validate_clip_file(&directory, &video_file)?;
     // Sample up to 24 evenly spaced frames across the clip using signalstats YAVG.
     let output = Command::new(ffmpeg)
         .creation_flags(CREATE_NO_WINDOW)
@@ -605,7 +701,10 @@ fn analyze_clip_brightness(clip_dir: String, video_file: String) -> Result<LowLi
     let (is_dark, label, gamma, brightness, contrast, saturation) = if avg_luma < 45.0 {
         (
             true,
-            format!("Very dark scene detected (avg brightness {:.0}/255) — Ultra Dark Rescue applied", avg_luma),
+            format!(
+                "Very dark scene detected (avg brightness {:.0}/255) — Ultra Dark Rescue applied",
+                avg_luma
+            ),
             1.28,
             0.04,
             1.05,
@@ -614,7 +713,10 @@ fn analyze_clip_brightness(clip_dir: String, video_file: String) -> Result<LowLi
     } else if avg_luma < 85.0 {
         (
             true,
-            format!("Low-light scene detected (avg brightness {:.0}/255) — Night Boost applied", avg_luma),
+            format!(
+                "Low-light scene detected (avg brightness {:.0}/255) — Night Boost applied",
+                avg_luma
+            ),
             1.15,
             0.025,
             1.04,
@@ -623,7 +725,10 @@ fn analyze_clip_brightness(clip_dir: String, video_file: String) -> Result<LowLi
     } else if avg_luma < 118.0 {
         (
             false,
-            format!("Slightly dim scene (avg brightness {:.0}/255) — gentle lift applied", avg_luma),
+            format!(
+                "Slightly dim scene (avg brightness {:.0}/255) — gentle lift applied",
+                avg_luma
+            ),
             1.08,
             0.01,
             1.02,
@@ -632,7 +737,10 @@ fn analyze_clip_brightness(clip_dir: String, video_file: String) -> Result<LowLi
     } else {
         (
             false,
-            format!("Scene is well-lit (avg brightness {:.0}/255) — no heavy boost needed", avg_luma),
+            format!(
+                "Scene is well-lit (avg brightness {:.0}/255) — no heavy boost needed",
+                avg_luma
+            ),
             1.0,
             0.0,
             1.0,
@@ -692,16 +800,14 @@ fn pick_audio_file() -> Option<String> {
 #[tauri::command]
 fn edit_clip_advanced(opts: EditClipOptions) -> Result<String, String> {
     let ffmpeg = find_ffmpeg().ok_or_else(|| "ffmpeg.exe not found".to_string())?;
-    let src = Path::new(&opts.clip_dir).join(&opts.video_file);
-    if !src.exists() {
-        return Err(format!("Source video not found: {}", src.display()));
-    }
+    let clip_dir = validate_clip_directory(&opts.clip_dir)?;
+    let src = validate_clip_file(&clip_dir, &opts.video_file)?;
     let stem = Path::new(&opts.video_file)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("clip");
     let stamp = Utc::now().format("%H%M%S");
-    let out = Path::new(&opts.clip_dir).join(format!("{stem}_edit_{stamp}.mp4"));
+    let out = clip_dir.join(format!("{stem}_edit_{stamp}.mp4"));
 
     let raw_dur = if opts.trim_end > opts.trim_start {
         opts.trim_end - opts.trim_start
@@ -762,7 +868,9 @@ fn edit_clip_advanced(opts: EditClipOptions) -> Result<String, String> {
                 vf.push("crop=min(iw\\,ih*9/16):ih:(iw-ow)/2:0,scale=720:1280".to_string());
             }
             "1:1" => {
-                vf.push("crop=min(iw\\,ih):min(iw\\,ih):(iw-ow)/2:(ih-oh)/2,scale=720:720".to_string());
+                vf.push(
+                    "crop=min(iw\\,ih):min(iw\\,ih):(iw-ow)/2:(ih-oh)/2,scale=720:720".to_string(),
+                );
             }
             _ => {}
         }
@@ -809,7 +917,8 @@ fn edit_clip_advanced(opts: EditClipOptions) -> Result<String, String> {
         }
 
         // Color preset + fine adjustments (including true gamma for low-light rescue)
-        let (mut gm, mut br, mut ct, mut sat) = (gamma_val, opts.brightness, opts.contrast, opts.saturation);
+        let (mut gm, mut br, mut ct, mut sat) =
+            (gamma_val, opts.brightness, opts.contrast, opts.saturation);
         match opts.color_preset.as_str() {
             "night_boost" => {
                 gm *= 1.18;
@@ -851,8 +960,14 @@ fn edit_clip_advanced(opts: EditClipOptions) -> Result<String, String> {
             _ => {}
         }
         let gm = gm.clamp(0.4, 3.0);
-        if (gm - 1.0).abs() > 0.01 || br.abs() > 0.01 || (ct - 1.0).abs() > 0.01 || (sat - 1.0).abs() > 0.01 {
-            vf.push(format!("eq=gamma={gm:.2}:brightness={br:.2}:contrast={ct:.2}:saturation={sat:.2}"));
+        if (gm - 1.0).abs() > 0.01
+            || br.abs() > 0.01
+            || (ct - 1.0).abs() > 0.01
+            || (sat - 1.0).abs() > 0.01
+        {
+            vf.push(format!(
+                "eq=gamma={gm:.2}:brightness={br:.2}:contrast={ct:.2}:saturation={sat:.2}"
+            ));
         }
 
         // Text / title overlay with animation
@@ -926,14 +1041,16 @@ fn edit_clip_advanced(opts: EditClipOptions) -> Result<String, String> {
         }
 
         cmd.args(["-vf", &vf.join(",")]);
-        cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]);
+        cmd.args([
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+        ]);
     } else {
         cmd.args(["-c:v", "copy"]);
     }
 
     // Audio pipeline (supports per-track volume, mute, mute time ranges & background music)
     let stream_count = count_audio_streams(&src);
-    let active_tracks: Vec<(usize, f64, Vec<(f64, f64, Option<String>)>)> = if opts.mute_original || stream_count == 0 {
+    let active_tracks: Vec<ActiveAudioTrack> = if opts.mute_original || stream_count == 0 {
         Vec::new()
     } else if let Some(ref ts) = opts.track_settings {
         ts.iter()
@@ -975,7 +1092,10 @@ fn edit_clip_advanced(opts: EditClipOptions) -> Result<String, String> {
             chain.push(format!("volume={vol:.2}"));
             for (range_idx, (rs, re, replacement)) in ranges.iter().enumerate() {
                 chain.push(format!("volume=0:enable='between(t\\,{rs:.2}\\,{re:.2})'"));
-                if let Some(kind) = replacement.as_deref().filter(|kind| *kind == "beep" || *kind == "quack") {
+                if let Some(kind) = replacement
+                    .as_deref()
+                    .filter(|kind| *kind == "beep" || *kind == "quack")
+                {
                     let rep_label = format!("rep{i}_{range_idx}");
                     let delay_ms = (rs.max(0.0) * 1000.0).round() as u64;
                     if kind == "beep" {
@@ -1020,7 +1140,11 @@ fn edit_clip_advanced(opts: EditClipOptions) -> Result<String, String> {
 
         if mix_labels.len() == 1 {
             if !post_af.is_empty() {
-                fc_parts.push(format!("{}[aout_pre];[aout_pre]{}[aout]", mix_labels[0], post_af.join(",")));
+                fc_parts.push(format!(
+                    "{}[aout_pre];[aout_pre]{}[aout]",
+                    mix_labels[0],
+                    post_af.join(",")
+                ));
             } else {
                 fc_parts.push(format!("{}anull[aout]", mix_labels[0]));
             }
@@ -1046,10 +1170,15 @@ fn edit_clip_advanced(opts: EditClipOptions) -> Result<String, String> {
     cmd.args(["-t", &format!("{final_dur:.2}"), "-movflags", "+faststart"])
         .arg(&out);
 
-    let output = cmd.output().map_err(|e| format!("FFmpeg failed to run: {e}"))?;
+    let output = cmd
+        .output()
+        .map_err(|e| format!("FFmpeg failed to run: {e}"))?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("Export failed: {}", err.lines().last().unwrap_or("unknown FFmpeg error")));
+        return Err(format!(
+            "Export failed: {}",
+            err.lines().last().unwrap_or("unknown FFmpeg error")
+        ));
     }
     Ok(out.to_string_lossy().to_string())
 }
@@ -1063,13 +1192,14 @@ fn edit_clip(
     music_path: Option<String>,
 ) -> Result<String, String> {
     let ffmpeg = find_ffmpeg().ok_or_else(|| "ffmpeg.exe not found".to_string())?;
-    let src = Path::new(&clip_dir).join(&video_file);
+    let clip_dir = validate_clip_directory(&clip_dir)?;
+    let src = validate_clip_file(&clip_dir, &video_file)?;
     let stem = Path::new(&video_file)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("clip");
     let stamp = Utc::now().format("%H%M%S");
-    let out = Path::new(&clip_dir).join(format!("{stem}_edit_{stamp}.mp4"));
+    let out = clip_dir.join(format!("{stem}_edit_{stamp}.mp4"));
 
     let mut cmd = Command::new(ffmpeg);
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -1098,14 +1228,19 @@ fn edit_clip(
 }
 
 #[tauri::command]
-fn generate_contact_sheet(clip_dir: String, video_file: String, interval: u32) -> Result<String, String> {
+fn generate_contact_sheet(
+    clip_dir: String,
+    video_file: String,
+    interval: u32,
+) -> Result<String, String> {
     let ffmpeg = find_ffmpeg().ok_or_else(|| "ffmpeg.exe not found".to_string())?;
-    let src = Path::new(&clip_dir).join(&video_file);
+    let clip_dir = validate_clip_directory(&clip_dir)?;
+    let src = validate_clip_file(&clip_dir, &video_file)?;
     let stem = Path::new(&video_file)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("clip");
-    let out = Path::new(&clip_dir).join(format!("{stem}_contact.jpg"));
+    let out = clip_dir.join(format!("{stem}_contact.jpg"));
     let vf = format!("fps=1/{},scale=320:-1,tile=4x4", interval.max(1));
     let status = Command::new(ffmpeg)
         .creation_flags(CREATE_NO_WINDOW)
@@ -1305,14 +1440,18 @@ fn scan_games() -> Vec<GameProfile> {
         }
     }
 
-    found.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    found.sort_by_key(|game| game.name.to_lowercase());
     cfg.games = found.clone();
     let _ = cfg.save_to(&cfg_path);
     found
 }
 
 #[tauri::command]
-fn add_custom_game(name: String, install_dir: String, exe_name: String) -> Result<Vec<GameProfile>, String> {
+fn add_custom_game(
+    name: String,
+    install_dir: String,
+    exe_name: String,
+) -> Result<Vec<GameProfile>, String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return Err("Game name is required".to_string());
@@ -1333,7 +1472,7 @@ fn add_custom_game(name: String, install_dir: String, exe_name: String) -> Resul
             cover_url: None,
         },
     );
-    cfg.games.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    cfg.games.sort_by_key(|game| game.name.to_lowercase());
     cfg.save_to(&cfg_path)?;
     Ok(cfg.games)
 }
@@ -1420,9 +1559,11 @@ fn get_game_disk_stats() -> Vec<GameDiskStats> {
 
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
-    Command::new("cmd.exe")
-        .args(["/C", "start", "", &url])
-        .creation_flags(CREATE_NO_WINDOW)
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("Only HTTP and HTTPS links can be opened".to_string());
+    }
+    Command::new("explorer.exe")
+        .arg(url)
         .spawn()
         .map_err(|e| format!("Failed to open URL: {e}"))?;
     Ok(())
@@ -1455,4 +1596,40 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running SynthClip UI");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{validate_clip_directory_under, validate_clip_file};
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn clip_paths_stay_inside_the_library_and_clip_folder() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!(
+            "synthclip-ui-path-test-{}-{stamp}",
+            std::process::id()
+        ));
+        let root = temp.join("clips");
+        let clip = root.join("Game").join("clip_1");
+        let outside = temp.join("outside");
+        fs::create_dir_all(&clip).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(clip.join("clip_1.meta.json"), "{}").unwrap();
+        fs::write(clip.join("clip_1.mp4"), "video").unwrap();
+        fs::write(outside.join("private.txt"), "private").unwrap();
+
+        assert!(validate_clip_directory_under(&root, &clip).is_ok());
+        assert!(validate_clip_directory_under(&root, &root.join("Game")).is_err());
+        assert!(validate_clip_directory_under(&root, &outside).is_err());
+        let clip = fs::canonicalize(&clip).unwrap();
+        assert!(validate_clip_file(&clip, "clip_1.mp4").is_ok());
+        assert!(validate_clip_file(&clip, "../outside/private.txt").is_err());
+
+        fs::remove_dir_all(temp).unwrap();
+    }
 }

@@ -124,7 +124,9 @@ fn open_ui_app() {
             }
         }
     }
-    let fallback = PathBuf::from(r"C:\Users\Dev\Documents\SynthClip\ui\src-tauri\target\release\synthclip-ui.exe");
+    let fallback = PathBuf::from(
+        r"C:\Users\Dev\Documents\SynthClip\ui\src-tauri\target\release\synthclip-ui.exe",
+    );
     if fallback.exists() {
         let _ = std::process::Command::new(fallback).spawn();
     } else {
@@ -143,7 +145,9 @@ unsafe extern "system" fn tray_wnd_proc(
             let event = (lparam.0 & 0xFFFF) as u32;
             if event == WM_RBUTTONUP || event == WM_USER + 1 {
                 show_context_menu(hwnd);
-            } else if event == 0x0203 /* WM_LBUTTONDBLCLK */ {
+            } else if event == 0x0203
+            /* WM_LBUTTONDBLCLK */
+            {
                 open_ui_app();
             }
             LRESULT(0)
@@ -187,15 +191,20 @@ unsafe extern "system" fn tray_wnd_proc(
             let (icon_name, tip_text) = match wparam.0 {
                 1 => ("synthclip-paused.ico", "SynthClip — Privacy Shield Paused"),
                 2 => ("synthclip-muted.ico", "SynthClip — Recording (Mic Muted)"),
-                _ => ("synthclip-recording.ico", "SynthClip — Recording Buffer Active"),
+                _ => (
+                    "synthclip-recording.ico",
+                    "SynthClip — Recording Buffer Active",
+                ),
             };
             let hicon = load_hicon(icon_name);
-            let mut nid = NOTIFYICONDATAW::default();
-            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-            nid.hWnd = hwnd;
-            nid.uID = TRAY_ICON_ID;
-            nid.uFlags = NIF_ICON | NIF_TIP;
-            nid.hIcon = hicon;
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: TRAY_ICON_ID,
+                uFlags: NIF_ICON | NIF_TIP,
+                hIcon: hicon,
+                ..Default::default()
+            };
             let tip = to_wide_null(tip_text);
             let copy_len = tip.len().min(nid.szTip.len());
             nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
@@ -216,10 +225,30 @@ unsafe fn show_context_menu(hwnd: HWND) {
     };
     let _ = AppendMenuW(menu, MF_STRING, ID_OPEN_UI, w!("Open SynthClip"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    let _ = AppendMenuW(menu, MF_STRING, ID_SAVE_REPLAY, w!("Save Replay  (Alt+Num1)"));
-    let _ = AppendMenuW(menu, MF_STRING, ID_BOOKMARK, w!("Drop Bookmark  (Alt+Num2)"));
-    let _ = AppendMenuW(menu, MF_STRING, ID_TOGGLE_MIC, w!("Mute / Unmute Mic  (Alt+Num4)"));
-    let _ = AppendMenuW(menu, MF_STRING, ID_TAG_ISSUE, w!("Tag Stutter / Issue  (Alt+Num6)"));
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        ID_SAVE_REPLAY,
+        w!("Save Replay  (Alt+Num1)"),
+    );
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        ID_BOOKMARK,
+        w!("Drop Bookmark  (Alt+Num2)"),
+    );
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        ID_TOGGLE_MIC,
+        w!("Mute / Unmute Mic  (Alt+Num4)"),
+    );
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        ID_TAG_ISSUE,
+        w!("Tag Stutter / Issue  (Alt+Num6)"),
+    );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, ID_OPEN_CLIPS, w!("Open Clips Folder"));
     let _ = AppendMenuW(menu, MF_STRING, ID_KILL_QUIT, w!("Kill & Quit  (Alt+Num0)"));
@@ -227,7 +256,15 @@ unsafe fn show_context_menu(hwnd: HWND) {
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
     let _ = SetForegroundWindow(hwnd);
-    let _ = TrackPopupMenu(menu, TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, None, hwnd, None);
+    let _ = TrackPopupMenu(
+        menu,
+        TPM_BOTTOMALIGN | TPM_LEFTALIGN,
+        pt.x,
+        pt.y,
+        None,
+        hwnd,
+        None,
+    );
     let _ = DestroyMenu(menu);
 }
 
@@ -272,13 +309,15 @@ pub fn spawn_tray_thread(tx: Sender<HotkeyEvent>, clips_dir: PathBuf) -> thread:
             let _ = TRAY_HWND.set(hwnd.0 as usize);
             let hicon = load_hicon("synthclip-recording.ico");
 
-            let mut nid = NOTIFYICONDATAW::default();
-            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-            nid.hWnd = hwnd;
-            nid.uID = TRAY_ICON_ID;
-            nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-            nid.uCallbackMessage = WM_TRAY_CALLBACK;
-            nid.hIcon = hicon;
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: TRAY_ICON_ID,
+                uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+                uCallbackMessage: WM_TRAY_CALLBACK,
+                hIcon: hicon,
+                ..Default::default()
+            };
 
             let tip = to_wide_null("SynthClip — Zero-Copy Recorder Active");
             let copy_len = tip.len().min(nid.szTip.len());

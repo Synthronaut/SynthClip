@@ -247,6 +247,18 @@ export default function App() {
     }
   };
 
+  const deleteClip = async (clip: ClipEntry) => {
+    const label = clip.meta.display_name || clip.meta.game || clip.meta.id;
+    if (!window.confirm(`Permanently delete “${label}” and its files?`)) return;
+    try {
+      await invoke("delete_clip", { clipDir: clip.dir });
+      showToast("Clip deleted");
+      await refreshClips();
+    } catch (e) {
+      showToast(`Delete failed: ${String(e)}`);
+    }
+  };
+
   const selectedGame = games.find((game) => game.id === selectedGameId) ?? null;
   const selectedGameClips = useMemo(() => {
     if (!selectedGame) return [];
@@ -638,7 +650,7 @@ export default function App() {
                             <button className="btn btn-sm btn-primary" onClick={() => invoke("open_clip_file", { path: c.video_path })}><Play size={12} /> Play</button>
                             <button className="btn btn-sm" onClick={() => openEditor(c)}><Scissors size={12} /> Edit</button>
                             <button className="btn btn-sm" onClick={() => { setRenamingClip(c); setRenameName(c.meta.display_name || c.meta.game || c.meta.id); }}><Pencil size={12} /> Rename</button>
-                            <button className="btn btn-sm btn-danger" onClick={async () => { await invoke("delete_clip", { clipDir: c.dir }); showToast("Deleted clip"); refreshClips(); }}><Trash2 size={12} /></button>
+                            <button className="btn btn-sm btn-danger" onClick={() => deleteClip(c)}><Trash2 size={12} /></button>
                           </div>
                         </div>
                       );

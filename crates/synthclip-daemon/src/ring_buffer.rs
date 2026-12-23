@@ -62,6 +62,7 @@ fn safe_game_folder(raw: &str) -> String {
 }
 
 impl RingBuffer {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         buffer_dir: &Path,
         clips_dir: &Path,
@@ -315,7 +316,7 @@ impl RingBuffer {
         if !self
             .segments
             .iter()
-            .any(|seg| start_index.map_or(true, |start| seg.index >= start))
+            .any(|seg| start_index.is_none_or(|start| seg.index >= start))
         {
             bail!("No recorded segments available to save yet");
         }
@@ -337,7 +338,7 @@ impl RingBuffer {
         for seg in self
             .segments
             .iter()
-            .filter(|seg| start_index.map_or(true, |start| seg.index >= start))
+            .filter(|seg| start_index.is_none_or(|start| seg.index >= start))
         {
             let seg_path = self.active_dir.join(&seg.file_name);
             let mut reader = File::open(&seg_path)

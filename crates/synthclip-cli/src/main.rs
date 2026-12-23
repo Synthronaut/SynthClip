@@ -124,7 +124,7 @@ fn load_clips(clips_dir: &Path) -> Vec<(PathBuf, ClipMeta)> {
             }
         }
     }
-    out.sort_by(|a, b| b.1.created_at.cmp(&a.1.created_at));
+    out.sort_by_key(|(_, meta)| std::cmp::Reverse(meta.created_at));
     out
 }
 
@@ -150,7 +150,7 @@ fn analyze_telemetry(clip_dir: &Path, meta: &ClipMeta) -> (Vec<ClipMarker>, usiz
     let Ok(file) = File::open(&path) else {
         return (tags, count, peak_vram, peak_temp, peak_ft);
     };
-    for line in BufReader::new(file).lines().flatten() {
+    for line in BufReader::new(file).lines().map_while(|line| line.ok()) {
         if let Ok(s) = serde_json::from_str::<TelemetrySample>(&line) {
             count += 1;
             if s.vram_used_mb > peak_vram {

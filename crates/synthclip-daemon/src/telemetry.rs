@@ -135,8 +135,10 @@ impl TelemetryCollector {
         // System RAM usage
         let mut ram_used_mb = 0.0;
         unsafe {
-            let mut ms = MEMORYSTATUSEX::default();
-            ms.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            let mut ms = MEMORYSTATUSEX {
+                dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+                ..Default::default()
+            };
             if GlobalMemoryStatusEx(&mut ms).is_ok() {
                 ram_used_mb = (ms.ullTotalPhys - ms.ullAvailPhys) as f64 / (1024.0 * 1024.0);
             }

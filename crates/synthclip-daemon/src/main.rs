@@ -98,8 +98,10 @@ struct Cli {
 
 fn process_working_set_mb() -> f64 {
     unsafe {
-        let mut pmc = PROCESS_MEMORY_COUNTERS::default();
-        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let mut pmc = PROCESS_MEMORY_COUNTERS {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
         if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb).is_ok() {
             pmc.WorkingSetSize as f64 / (1024.0 * 1024.0)
         } else {
@@ -624,6 +626,7 @@ fn run_daemon() -> Result<()> {
         let capture_allowed = game_active || manual_recording;
         let privacy_paused =
             cfg.privacy_shield_enabled && game_active && !game_focused && !manual_recording;
+        audio_mgr.set_capture_active(capture_allowed && !privacy_paused);
 
         if capture_allowed {
             last_game_active_at = Some(Instant::now());
@@ -709,7 +712,6 @@ fn run_daemon() -> Result<()> {
                 || (game_state.is_some()
                     && !(cfg.privacy_shield_enabled
                         && game_state.as_ref().is_some_and(|game| !game.2)));
-            audio_mgr.set_capture_active(audio_active);
             game_pid.store(
                 if audio_active {
                     game_state.as_ref().map(|game| game.0).unwrap_or(0)

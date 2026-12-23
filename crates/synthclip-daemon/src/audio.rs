@@ -10,9 +10,9 @@ use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::mem::{size_of, ManuallyDrop};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -105,6 +105,12 @@ struct SessionAudioCapture {
     writers: [SessionWav; 3],
 }
 
+struct AudioTrackSink {
+    ring: Arc<Mutex<PcmRing>>,
+    session: Arc<Mutex<Option<SessionAudioCapture>>>,
+    track_index: usize,
+}
+
 impl SessionAudioCapture {
     fn create(directory: PathBuf) -> Result<Self> {
         fs::create_dir_all(&directory)?;
@@ -169,11 +175,27 @@ fn compress_pcm_chunk(path: &Path) -> Result<PathBuf> {
     let result = Command::new(ffmpeg)
         .creation_flags(CREATE_NO_WINDOW)
         .args([
-            "-y", "-loglevel", "error", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i",
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "s16le",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-i",
         ])
         .arg(path)
         .args([
-            "-c:a", "libopus", "-b:a", "32k", "-vbr", "on", "-application", "voip",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "32k",
+            "-vbr",
+            "on",
+            "-application",
+            "voip",
         ])
         .arg(&output)
         .status()?;
@@ -192,9 +214,7 @@ fn decode_opus_chunk(path: &Path, expected_bytes: usize) -> Result<Vec<u8>> {
         .creation_flags(CREATE_NO_WINDOW)
         .args(["-v", "error", "-i"])
         .arg(path)
-        .args([
-            "-f", "s16le", "-ar", "48000", "-ac", "2", "pipe:1",
-        ])
+        .args(["-f", "s16le", "-ar", "48000", "-ac", "2", "pipe:1"])
         .output()?;
     if !output.status.success() {
         anyhow::bail!("FFmpeg failed to decode audio chunk {}", path.display());
@@ -230,7 +250,9 @@ impl PcmRing {
                 .map(|entry| entry.path())
                 .filter(|path| {
                     path != &active_path
-                        && path.extension().is_some_and(|ext| ext == "pcm" || ext == "opus")
+                        && path
+                            .extension()
+                            .is_some_and(|ext| ext == "pcm" || ext == "opus")
                 })
                 .collect();
             next_chunk = old_chunks
@@ -264,7 +286,9 @@ impl PcmRing {
                     match compress_pcm_chunk(&path) {
                         Ok(compressed) => compressed,
                         Err(error) => {
-                            warn!("Opus ring compression unavailable; keeping PCM chunks: {error:#}");
+                            warn!(
+                                "Opus ring compression unavailable; keeping PCM chunks: {error:#}"
+                            );
                             compress_chunks = false;
                             path
                         }
@@ -272,9 +296,7 @@ impl PcmRing {
                 } else {
                     path
                 };
-                if stored_path.extension().is_some_and(|ext| ext == "opus")
-                    && logical_size == 0
-                {
+                if stored_path.extension().is_some_and(|ext| ext == "opus") && logical_size == 0 {
                     logical_size = 5 * TARGET_RATE as usize * BYTES_PER_FRAME;
                 }
                 chunks.push_back((stored_path, logical_size));
@@ -466,45 +488,52 @@ impl AudioCaptureManager {
         let mut handles = Vec::new();
         {
             let r = running.clone();
-            let ring = game_ring.clone();
             let pid = game_pid.clone();
-            let session = session.clone();
+            let sink = AudioTrackSink {
+                ring: game_ring.clone(),
+                session: session.clone(),
+                track_index: 0,
+            };
             handles.push(
                 thread::Builder::new()
                     .name("synthclip-audio-game".to_string())
                     .spawn(move || {
-                        process_capture_loop("Game", pid, r, ring, session, 0);
+                        process_capture_loop("Game", pid, r, sink);
                     })
                     .expect("spawn game audio thread"),
             );
         }
         {
             let r = running.clone();
-            let ring = discord_ring.clone();
             let pid = discord_pid.clone();
-            let session = session.clone();
+            let sink = AudioTrackSink {
+                ring: discord_ring.clone(),
+                session: session.clone(),
+                track_index: 1,
+            };
             handles.push(
                 thread::Builder::new()
                     .name("synthclip-audio-discord".to_string())
                     .spawn(move || {
-                        process_capture_loop("Discord", pid, r, ring, session, 1);
+                        process_capture_loop("Discord", pid, r, sink);
                     })
                     .expect("spawn Discord audio thread"),
             );
         }
         {
             let r = running.clone();
-            let ring = mic_ring.clone();
             let muted = mic_muted.clone();
             let active = capture_active.clone();
-            let session = session.clone();
+            let sink = AudioTrackSink {
+                ring: mic_ring.clone(),
+                session: session.clone(),
+                track_index: 2,
+            };
             handles.push(
                 thread::Builder::new()
                     .name("synthclip-audio-mic".to_string())
                     .spawn(move || {
-                        if let Err(e) =
-                            capture_loop(eCapture, false, r, ring, muted, active, session, 2)
-                        {
+                        if let Err(e) = capture_loop(eCapture, false, r, muted, active, sink) {
                             warn!("WASAPI microphone capture stopped: {e}");
                         }
                     })
@@ -620,7 +649,10 @@ mod tests {
 
         let (compressed_path, logical_bytes) = ring.chunks.front().unwrap();
         assert_eq!(*logical_bytes, chunk_bytes);
-        assert_eq!(compressed_path.extension().and_then(|ext| ext.to_str()), Some("opus"));
+        assert_eq!(
+            compressed_path.extension().and_then(|ext| ext.to_str()),
+            Some("opus")
+        );
         assert!(fs::metadata(compressed_path).unwrap().len() < 100_000);
 
         let out = dir.join("roundtrip.wav");
@@ -753,9 +785,7 @@ fn process_capture_loop(
     label: &'static str,
     pid_ref: Arc<AtomicU32>,
     running: Arc<AtomicBool>,
-    ring: Arc<Mutex<PcmRing>>,
-    session: Arc<Mutex<Option<SessionAudioCapture>>>,
-    track_index: usize,
+    sink: AudioTrackSink,
 ) {
     unsafe {
         let result = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -776,12 +806,14 @@ fn process_capture_loop(
             capture_client_loop(
                 client,
                 running.clone(),
-                ring.clone(),
                 pid_ref.clone(),
                 pid,
                 label,
-                session.clone(),
-                track_index,
+                AudioTrackSink {
+                    ring: sink.ring.clone(),
+                    session: sink.session.clone(),
+                    track_index: sink.track_index,
+                },
             )
         }) {
             Ok(()) => {}
@@ -795,12 +827,10 @@ fn process_capture_loop(
 fn capture_client_loop(
     client: IAudioClient,
     running: Arc<AtomicBool>,
-    ring: Arc<Mutex<PcmRing>>,
     pid_ref: Arc<AtomicU32>,
     target_pid: u32,
     label: &'static str,
-    session: Arc<Mutex<Option<SessionAudioCapture>>>,
-    track_index: usize,
+    sink: AudioTrackSink,
 ) -> Result<()> {
     unsafe {
         // The process-loopback virtual endpoint does not implement GetMixFormat.
@@ -871,12 +901,12 @@ fn capture_client_loop(
                                 &mut scratch,
                             );
                         }
-                        if let Ok(mut guard) = ring.lock() {
+                        if let Ok(mut guard) = sink.ring.lock() {
                             if let Err(error) = guard.push_bytes(&scratch) {
                                 warn!("WASAPI {label} audio ring write failed: {error}");
                             }
                         }
-                        append_session_audio(&session, track_index, &scratch);
+                        append_session_audio(&sink.session, sink.track_index, &scratch);
                     }
                     let _ = capture_client.ReleaseBuffer(num_frames);
                 }
@@ -892,11 +922,9 @@ fn capture_loop(
     data_flow: EDataFlow,
     is_loopback: bool,
     running: Arc<AtomicBool>,
-    ring: Arc<Mutex<PcmRing>>,
     muted: Arc<AtomicBool>,
     capture_active: Arc<AtomicBool>,
-    session: Arc<Mutex<Option<SessionAudioCapture>>>,
-    track_index: usize,
+    sink: AudioTrackSink,
 ) -> Result<()> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -965,7 +993,7 @@ fn capture_loop(
                         .is_ok()
                     {
                         let n = num_frames as usize;
-                        if n > 0 {
+                        if n > 0 && capture_active.load(Ordering::Relaxed) {
                             let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
                                 || muted.load(Ordering::Relaxed);
                             if is_silent || data_ptr.is_null() {
@@ -984,14 +1012,12 @@ fn capture_loop(
                                     &mut scratch,
                                 );
                             }
-                            if capture_active.load(Ordering::Relaxed) {
-                                if let Ok(mut guard) = ring.lock() {
-                                    if let Err(error) = guard.push_bytes(&scratch) {
-                                        warn!("WASAPI audio ring write failed: {error}");
-                                    }
+                            if let Ok(mut guard) = sink.ring.lock() {
+                                if let Err(error) = guard.push_bytes(&scratch) {
+                                    warn!("WASAPI audio ring write failed: {error}");
                                 }
-                                append_session_audio(&session, track_index, &scratch);
                             }
+                            append_session_audio(&sink.session, sink.track_index, &scratch);
                         }
                         let _ = capture_client.ReleaseBuffer(num_frames);
                     }
