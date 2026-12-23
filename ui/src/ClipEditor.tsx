@@ -35,6 +35,7 @@ type AudioRangeDrag = {
 interface ClipEditorProps {
   clip: ClipEntry;
   initialTime?: number;
+  autoLowLight?: boolean;
   onClose: () => void;
   onExported: (outputPath: string) => void;
   showToast: (msg: string) => void;
@@ -56,6 +57,7 @@ function fmtSize(bytes: number): string {
 export default function ClipEditor({
   clip,
   initialTime = 0,
+  autoLowLight = false,
   onClose,
   onExported,
   showToast,
@@ -231,12 +233,12 @@ export default function ClipEditor({
 
   const telemetryPoints = useMemo(() => {
     if (telemetrySamples.length < 2) return "";
-    const values = telemetrySamples.map((s) => s.frame_time_ms);
+    const values = telemetrySamples.map((s) => s.encode_latency_ms);
     const min = Math.min(...values);
     const max = Math.max(...values, min + 1);
     return telemetrySamples.map((sample, index) => {
       const x = (Math.max(0, Math.min(duration, sample.offset_seconds)) / duration) * 100;
-      const y = 92 - ((sample.frame_time_ms - min) / (max - min)) * 78;
+      const y = 92 - ((sample.encode_latency_ms - min) / (max - min)) * 78;
       return `${x.toFixed(2)},${y.toFixed(2)}`;
     }).join(" ");
   }, [duration, telemetrySamples]);
@@ -405,6 +407,10 @@ export default function ClipEditor({
       setAnalyzingLight(false);
     }
   };
+
+  useEffect(() => {
+    if (autoLowLight) void handleAutoLowLight();
+  }, [autoLowLight, clip.meta.id]);
 
   const handleBrowseMusic = async () => {
     try {

@@ -100,9 +100,9 @@ export default function TelemetryModal({
         title: "Frame / Encode Time",
         unit: "ms",
         color: "#7c72ff",
-        threshold: { value: 50, label: "50 ms spike", color: "#f5b942" },
+        threshold: { value: 50, label: "50 ms encoder stall", color: "#f5b942" },
         yMinFixed: 0,
-        getValue: (s) => s.frame_time_ms,
+        getValue: (s) => s.encode_latency_ms,
       },
     ],
     [samples]
@@ -169,9 +169,9 @@ export default function TelemetryModal({
             </strong>
           </div>
           <div className="telemetry-kpi">
-            <small>Peak Frame Time</small>
+            <small>Peak Encoder Latency</small>
             <strong style={{ color: "#a59eff" }}>
-              {clip.peak_frame_time_ms.toFixed(1)} ms
+              {clip.peak_encode_latency_ms.toFixed(1)} ms
             </strong>
           </div>
           <div className="telemetry-kpi">
@@ -197,7 +197,7 @@ export default function TelemetryModal({
                 Temp {activeSample.gpu_temp_c.toFixed(0)}°C
               </span>
               <span style={{ color: "#a59eff" }}>
-                Frame {activeSample.frame_time_ms.toFixed(1)} ms
+                Encode {activeSample.encode_latency_ms.toFixed(1)} ms
               </span>
               <span>GPU {activeSample.gpu_util_pct.toFixed(0)}%</span>
               <span>CPU {activeSample.cpu_pct.toFixed(0)}%</span>

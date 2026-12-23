@@ -67,7 +67,9 @@ impl TelemetryCollector {
             if init_ok {
                 let dev_ok = unsafe {
                     lib.get::<PfnGetHandleByIndex>(b"nvmlDeviceGetHandleByIndex_v2\0")
-                        .or_else(|_| lib.get::<PfnGetHandleByIndex>(b"nvmlDeviceGetHandleByIndex\0"))
+                        .or_else(|_| {
+                            lib.get::<PfnGetHandleByIndex>(b"nvmlDeviceGetHandleByIndex\0")
+                        })
                         .map(|f| f(0, &mut nvml_device) == NVML_SUCCESS)
                         .unwrap_or(false)
                 };
@@ -82,7 +84,11 @@ impl TelemetryCollector {
             warn!("nvml.dll not found; falling back to CPU/RAM-only telemetry");
         }
 
-        let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let (mut idle, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
         unsafe {
             let _ = GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user));
         }
@@ -96,7 +102,7 @@ impl TelemetryCollector {
         }
     }
 
-    pub fn sample(&mut self, offset_seconds: f64, frame_time_ms: f32) -> TelemetrySample {
+    pub fn sample(&mut self, offset_seconds: f64, encode_latency_ms: f32) -> TelemetrySample {
         let (mut vram_used_mb, mut vram_total_mb) = (0.0, 0.0);
         let (mut gpu_util_pct, mut gpu_temp_c) = (0.0f32, 0.0f32);
 
@@ -139,8 +145,11 @@ impl TelemetryCollector {
         // System CPU usage delta
         let mut cpu_pct = 0.0f32;
         unsafe {
-            let (mut idle, mut kernel, mut user) =
-                (FILETIME::default(), FILETIME::default(), FILETIME::default());
+            let (mut idle, mut kernel, mut user) = (
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+            );
             if GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).is_ok() {
                 let i = ft_to_u64(idle);
                 let k = ft_to_u64(kernel);
@@ -167,7 +176,7 @@ impl TelemetryCollector {
             gpu_temp_c,
             cpu_pct: (cpu_pct * 10.0).round() / 10.0,
             ram_used_mb: (ram_used_mb * 10.0).round() / 10.0,
-            frame_time_ms: (frame_time_ms * 100.0).round() / 100.0,
+            encode_latency_ms: (encode_latency_ms * 100.0).round() / 100.0,
         }
     }
 }

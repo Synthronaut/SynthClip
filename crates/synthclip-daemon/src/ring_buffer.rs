@@ -259,6 +259,16 @@ impl RingBuffer {
         self.prune_old();
     }
 
+    pub fn clear_replay_buffer(&mut self) {
+        let _ = self.finalize_current_segment();
+        while let Some(segment) = self.segments.pop_front() {
+            let _ = fs::remove_file(self.active_dir.join(segment.file_name));
+        }
+        self.pending_bookmarks.clear();
+        self.pending_hardware_tags.clear();
+        self.telemetry_ring.clear();
+    }
+
     pub fn start_manual_recording(&mut self) -> Result<()> {
         if self.manual_start_index.is_some() {
             return Ok(());
@@ -322,6 +332,7 @@ impl RingBuffer {
         let mut total_duration = 0.0;
         let mut total_frames = 0u64;
         let mut total_bytes = 0u64;
+        let mut saved_segment_count = 0usize;
 
         for seg in self
             .segments
@@ -335,6 +346,7 @@ impl RingBuffer {
             total_duration += seg.duration_seconds;
             total_frames += seg.frame_count;
             total_bytes += copied;
+            saved_segment_count += 1;
         }
         out_writer.flush()?;
         drop(out_writer);
@@ -422,7 +434,8 @@ impl RingBuffer {
 
             cmd.args(["-c:v", "copy"]);
             if game_idx.is_some() || discord_idx.is_some() || mic_idx.is_some() {
-                cmd.args(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
+                cmd.args(["-c:a", "aac", "-b:a", "192k", "-t"])
+                    .arg(format!("{total_duration:.3}"));
             }
             cmd.args(["-movflags", "+faststart"]).arg(&mp4_path);
 
@@ -519,7 +532,7 @@ impl RingBuffer {
             duration_seconds: total_duration,
             total_frames,
             total_bytes,
-            segment_count: self.segments.len(),
+            segment_count: saved_segment_count,
             video_file: video_file.clone(),
             tracks,
             bookmarks,

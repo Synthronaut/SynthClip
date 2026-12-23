@@ -17,6 +17,7 @@ use clap::{Parser, ValueEnum};
 use hotkeys::HotkeyEvent;
 use nvenc::NvencEncoder;
 use ring_buffer::RingBuffer;
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -136,14 +137,19 @@ fn foreground_window_pid() -> Option<u32> {
 }
 
 fn process_id_by_exe(exe_name: &str) -> Option<u32> {
+    process_ids_by_exe().remove(&exe_name.to_ascii_lowercase())
+}
+
+fn process_ids_by_exe() -> HashMap<String, u32> {
     unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return HashMap::new();
+        };
         let mut entry = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
-        let wanted = exe_name.to_ascii_lowercase();
-        let mut found = None;
+        let mut found = HashMap::new();
         if Process32FirstW(snapshot, &mut entry).is_ok() {
             loop {
                 let len = entry
@@ -152,10 +158,9 @@ fn process_id_by_exe(exe_name: &str) -> Option<u32> {
                     .position(|c| *c == 0)
                     .unwrap_or(entry.szExeFile.len());
                 let current = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                if current.eq_ignore_ascii_case(&wanted) {
-                    found = Some(entry.th32ProcessID);
-                    break;
-                }
+                found
+                    .entry(current.to_ascii_lowercase())
+                    .or_insert(entry.th32ProcessID);
                 if Process32NextW(snapshot, &mut entry).is_err() {
                     break;
                 }
@@ -166,24 +171,26 @@ fn process_id_by_exe(exe_name: &str) -> Option<u32> {
     }
 }
 
-fn configured_game_pid(config: &SynthClipConfig) -> Option<u32> {
-    if let Some(pid) = config
+fn configured_game(config: &SynthClipConfig) -> Option<(u32, String, bool)> {
+    let foreground_title = foreground_window_title().to_lowercase();
+    let foreground_pid = foreground_window_pid();
+    let processes = process_ids_by_exe();
+    config
         .games
         .iter()
-        .filter(|g| !g.exe_name.trim().is_empty())
-        .find_map(|g| process_id_by_exe(&g.exe_name))
-    {
-        return Some(pid);
-    }
-    let title = foreground_window_title().to_lowercase();
-    if config
-        .games
-        .iter()
-        .any(|game| !game.name.is_empty() && title.contains(&game.name.to_lowercase()))
-    {
-        return foreground_window_pid();
-    }
-    None
+        .filter(|game| game.record_enabled)
+        .find_map(|game| {
+            let found_pid = if game.exe_name.trim().is_empty() {
+                None
+            } else {
+                processes.get(&game.exe_name.to_ascii_lowercase()).copied()
+            };
+            let title_matches = !game.name.trim().is_empty()
+                && foreground_title.contains(&game.name.to_lowercase());
+            let pid = found_pid.or_else(|| title_matches.then_some(foreground_pid).flatten())?;
+            let focused = foreground_pid == Some(pid) || title_matches;
+            Some((pid, game.name.clone(), focused))
+        })
 }
 
 fn poll_cmd_mailbox() -> Vec<String> {
@@ -386,12 +393,16 @@ fn run_daemon() -> Result<()> {
     )?;
     let mut telemetry = TelemetryCollector::new();
     let mic_muted_flag = Arc::new(AtomicBool::new(false));
-    let game_pid = Arc::new(AtomicU32::new(configured_game_pid(&cfg).unwrap_or(0)));
+    let mut game_state = configured_game(&cfg);
+    let game_pid = Arc::new(AtomicU32::new(
+        game_state.as_ref().map(|g| g.0).unwrap_or(0),
+    ));
     let discord_pid = Arc::new(AtomicU32::new(
         process_id_by_exe("Discord.exe").unwrap_or(0),
     ));
     let mut audio_mgr = audio::AudioCaptureManager::start(
         cfg.replay_buffer_seconds,
+        cfg.discord_buffer_minutes.saturating_mul(60),
         cfg.buffer_dir.join("audio_ring"),
         mic_muted_flag.clone(),
         game_pid.clone(),
@@ -411,8 +422,8 @@ fn run_daemon() -> Result<()> {
     let mut last_fps = cfg.fps as f64;
     let mut last_enc_ms = 0.0;
     let mut last_mbps = 0.0;
-    let mut last_frame_time_ms = (1000.0 / cfg.fps as f64) as f32;
-    let mut last_sample = telemetry.sample(0.0, last_frame_time_ms);
+    let mut last_encode_latency_ms = 0.0f32;
+    let mut last_sample = telemetry.sample(0.0, last_encode_latency_ms);
     let mut dropped_ticks: u64 = 0;
     let mut mic_muted = false;
     let mut manual_recording = false;
@@ -424,6 +435,8 @@ fn run_daemon() -> Result<()> {
     let mut first_capture_attempt_logged = false;
     let mut first_capture_frame_logged = false;
     let mut first_encode_logged = false;
+    let mut last_game_active_at: Option<Instant> = None;
+    let mut idle_buffer_cleared = false;
 
     let mut pending_events: Vec<HotkeyEvent> = Vec::new();
 
@@ -470,11 +483,17 @@ fn run_daemon() -> Result<()> {
                         cfg.privacy_shield_enabled = new_cfg.privacy_shield_enabled;
                         cfg.telemetry_enabled = new_cfg.telemetry_enabled;
                         cfg.chimes_enabled = new_cfg.chimes_enabled;
+                        cfg.games = new_cfg.games;
+                        cfg.crash_grace_seconds = new_cfg.crash_grace_seconds;
+                        cfg.discord_buffer_minutes = new_cfg.discord_buffer_minutes.clamp(1, 60);
                         cfg.replay_buffer_seconds = new_cfg
                             .replay_buffer_seconds
                             .clamp(cfg.segment_seconds, 3600.max(cfg.segment_seconds));
                         ring.set_max_window_seconds(cfg.replay_buffer_seconds);
-                        audio_mgr.resize_buffers(cfg.replay_buffer_seconds);
+                        audio_mgr.resize_buffers(
+                            cfg.replay_buffer_seconds,
+                            cfg.discord_buffer_minutes.saturating_mul(60),
+                        );
                         info!(
                             "Config reloaded (privacy_shield={}, telemetry={})",
                             cfg.privacy_shield_enabled, cfg.telemetry_enabled
@@ -488,8 +507,7 @@ fn run_daemon() -> Result<()> {
         for ev in pending_events.drain(..) {
             match ev {
                 HotkeyEvent::SaveReplay => {
-                    let fg = foreground_window_title();
-                    let game = if fg.is_empty() { None } else { Some(fg) };
+                    let game = game_state.as_ref().map(|g| g.1.clone());
                     match ring.save_replay(game, Some(&audio_mgr)) {
                         Ok(path) => {
                             last_saved_clip =
@@ -550,8 +568,7 @@ fn run_daemon() -> Result<()> {
                         match audio_mgr.start_manual_session(directory) {
                             Ok(()) => match ring.start_manual_recording() {
                                 Ok(()) => {
-                                    let title = foreground_window_title();
-                                    manual_game = if title.is_empty() { None } else { Some(title) };
+                                    manual_game = game_state.as_ref().map(|g| g.1.clone());
                                     manual_recording = true;
                                     info!("Full-session recording started");
                                     chimes::play_mic_toggle(cfg.chimes_enabled);
@@ -578,25 +595,19 @@ fn run_daemon() -> Result<()> {
                     let stamp = Utc::now().format("%Y%m%d_%H%M%S");
                     let out_dir = cfg.clips_dir.join(format!("voice_{stamp}"));
                     let _ = fs::create_dir_all(&out_dir);
-                    let g_wav = out_dir.join("_game.wav");
                     let d_wav = out_dir.join("_discord.wav");
                     let m_wav = out_dir.join("_mic.wav");
-                    let (hg, hd, hm) = audio_mgr.dump_tracks(
-                        &g_wav,
+                    let (hd, hm) = audio_mgr.dump_voice_tracks(
                         &d_wav,
                         &m_wav,
                         (cfg.discord_buffer_minutes * 60) as f64,
                     );
-                    if hg || hd || hm {
+                    if hd || hm {
                         if let Some(ffmpeg) = synthclip_common::find_ffmpeg() {
                             let mp3 = out_dir.join(format!("voice_{stamp}.mp3"));
                             let mut cmd = std::process::Command::new(ffmpeg);
                             cmd.args(["-y", "-loglevel", "error"]);
                             let mut inputs = 0usize;
-                            if hg {
-                                cmd.arg("-i").arg(&g_wav);
-                                inputs += 1;
-                            }
                             if hd {
                                 cmd.arg("-i").arg(&d_wav);
                                 inputs += 1;
@@ -618,14 +629,26 @@ fn run_daemon() -> Result<()> {
                             } else {
                                 cmd.args(["-b:a", "128k"]);
                             }
-                            let _ = cmd.arg(&mp3).status();
-                            let _ = fs::remove_file(&g_wav);
+                            let result = cmd.arg(&mp3).status();
                             let _ = fs::remove_file(&d_wav);
                             let _ = fs::remove_file(&m_wav);
-                            last_saved_clip = Some(format!("voice_{stamp}.mp3"));
-                            info!("Saved Discord/voice buffer -> {}", mp3.display());
+                            if matches!(result, Ok(status) if status.success()) && mp3.exists() {
+                                last_saved_clip = Some(format!("voice_{stamp}.mp3"));
+                                info!("Saved Discord/voice buffer -> {}", mp3.display());
+                                chimes::play_saved(cfg.chimes_enabled);
+                            } else {
+                                last_error = Some(
+                                    "FFmpeg failed to create the Discord voice export".to_string(),
+                                );
+                                chimes::play_error(cfg.chimes_enabled);
+                            }
+                        } else {
+                            last_error = Some(
+                                "ffmpeg.exe not found; cannot export the Discord voice buffer"
+                                    .to_string(),
+                            );
+                            chimes::play_error(cfg.chimes_enabled);
                         }
-                        chimes::play_saved(cfg.chimes_enabled);
                     } else {
                         warn!("No audio buffered yet for Discord dump");
                         chimes::play_error(cfg.chimes_enabled);
@@ -669,15 +692,25 @@ fn run_daemon() -> Result<()> {
 
         // Alt-Tab Privacy Shield: hold last frame cleanly when toggled on and focused on a browser/desktop.
         let fg_title = foreground_window_title();
-        let privacy_paused = cfg.privacy_shield_enabled
-            && (fg_title.is_empty()
-                || fg_title.contains("Chrome")
-                || fg_title.contains("Edge")
-                || fg_title.contains("Firefox")
-                || fg_title.contains("Discord")
-                || fg_title.contains("Settings"));
+        let game_active = game_state.is_some();
+        let game_focused = game_state.as_ref().is_some_and(|g| g.2);
+        let capture_allowed = game_active || manual_recording;
+        let privacy_paused =
+            cfg.privacy_shield_enabled && game_active && !game_focused && !manual_recording;
 
-        if !privacy_paused {
+        if capture_allowed {
+            last_game_active_at = Some(Instant::now());
+            idle_buffer_cleared = false;
+        } else if let Some(last_active) = last_game_active_at {
+            if !idle_buffer_cleared
+                && last_active.elapsed() >= Duration::from_secs(cfg.crash_grace_seconds as u64)
+            {
+                ring.clear_replay_buffer();
+                idle_buffer_cleared = true;
+            }
+        }
+
+        if capture_allowed && !privacy_paused {
             if !first_capture_attempt_logged {
                 info!("First DXGI capture attempt started");
                 first_capture_attempt_logged = true;
@@ -703,39 +736,48 @@ fn run_daemon() -> Result<()> {
 
         let force_idr = ring.needs_new_segment();
         let enc_t0 = Instant::now();
-        match encoder.encode_frame(force_idr) {
-            Ok(pkt) => {
-                if !first_encode_logged {
-                    info!("First NVENC packet returned ({} bytes)", pkt.bytes.len());
-                    first_encode_logged = true;
+        if capture_allowed && !privacy_paused {
+            match encoder.encode_frame(force_idr) {
+                Ok(pkt) => {
+                    if !first_encode_logged {
+                        info!("First NVENC packet returned ({} bytes)", pkt.bytes.len());
+                        first_encode_logged = true;
+                    }
+                    let enc_us = enc_t0.elapsed().as_micros() as u64;
+                    last_encode_latency_ms = (enc_us as f32) / 1000.0;
+                    if let Err(e) = ring.write_packet(&pkt.bytes, pkt.is_idr) {
+                        error!("Ring buffer write error: {e}");
+                    }
+                    stats_frames += 1;
+                    stats_encode_us += enc_us;
+                    stats_bytes += pkt.bytes.len() as u64;
                 }
-                let enc_us = enc_t0.elapsed().as_micros() as u64;
-                last_frame_time_ms = (enc_us as f32) / 1000.0;
-                if let Err(e) = ring.write_packet(&pkt.bytes, pkt.is_idr) {
-                    error!("Ring buffer write error: {e}");
+                Err(e) => {
+                    error!("NVENC encode error: {e}");
+                    last_error = Some(e.to_string());
                 }
-                stats_frames += 1;
-                stats_encode_us += enc_us;
-                stats_bytes += pkt.bytes.len() as u64;
-            }
-            Err(e) => {
-                error!("NVENC encode error: {e}");
-                last_error = Some(e.to_string());
             }
         }
 
         // 1 Hz hardware telemetry sidecar sampling (NVML + RAM + CPU).
-        if cfg.telemetry_enabled && last_telemetry_at.elapsed() >= Duration::from_secs(1) {
-            last_sample = telemetry.sample(started_at.elapsed().as_secs_f64(), last_frame_time_ms);
+        if cfg.telemetry_enabled
+            && capture_allowed
+            && !privacy_paused
+            && last_telemetry_at.elapsed() >= Duration::from_secs(1)
+        {
+            last_sample =
+                telemetry.sample(started_at.elapsed().as_secs_f64(), last_encode_latency_ms);
             ring.push_telemetry(last_sample.clone());
             last_telemetry_at = Instant::now();
         }
 
         // Write live heartbeat status JSON once per second for the UI.
         if last_status_at.elapsed() >= Duration::from_secs(1) {
-            if let Some(pid) = configured_game_pid(&cfg) {
-                game_pid.store(pid, Ordering::Relaxed);
-            }
+            game_state = configured_game(&cfg);
+            game_pid.store(
+                game_state.as_ref().map(|g| g.0).unwrap_or(0),
+                Ordering::Relaxed,
+            );
             discord_pid.store(
                 process_id_by_exe("Discord.exe").unwrap_or(0),
                 Ordering::Relaxed,
@@ -757,12 +799,26 @@ fn run_daemon() -> Result<()> {
                     "privacy_paused".to_string()
                 } else if manual_recording {
                     "manual".to_string()
-                } else {
+                } else if game_active {
                     "recording".to_string()
+                } else {
+                    "idle".to_string()
                 },
-                fps: (last_fps * 10.0).round() / 10.0,
-                encode_ms: (last_enc_ms * 100.0).round() / 100.0,
-                bitrate_mbps: (last_mbps * 100.0).round() / 100.0,
+                fps: if capture_allowed && !privacy_paused {
+                    (last_fps * 10.0).round() / 10.0
+                } else {
+                    0.0
+                },
+                encode_ms: if capture_allowed && !privacy_paused {
+                    (last_enc_ms * 100.0).round() / 100.0
+                } else {
+                    0.0
+                },
+                bitrate_mbps: if capture_allowed && !privacy_paused {
+                    (last_mbps * 100.0).round() / 100.0
+                } else {
+                    0.0
+                },
                 ram_mb: (process_working_set_mb() * 10.0).round() / 10.0,
                 vram_used_mb: last_sample.vram_used_mb,
                 vram_total_mb: last_sample.vram_total_mb,
@@ -780,7 +836,7 @@ fn run_daemon() -> Result<()> {
                 orphaned_segments: ring.orphaned_count,
                 last_saved_clip: last_saved_clip.clone(),
                 last_error: last_error.clone(),
-                active_window_title: fg_title,
+                active_window_title: game_state.as_ref().map(|g| g.1.clone()).unwrap_or(fg_title),
                 codec: cfg.codec.as_str().to_uppercase(),
                 preset: cfg.preset.as_str().to_uppercase(),
                 resolution: format!("{}x{}@{}", capture.out_width, capture.out_height, cfg.fps),

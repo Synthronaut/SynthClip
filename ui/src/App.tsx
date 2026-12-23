@@ -30,10 +30,10 @@ import type { AppOverview, ClipEntry, GameProfile, SynthClipConfig, TelemetrySam
 type Tab = "capture" | "games" | "settings";
 
 function tradeoffText(w: number, h: number, fps: number): string {
-  if (w <= 1280 && fps <= 60) return "~0.5–1% GPU · ~55 MB VRAM · ultra-light";
-  if (w <= 1920 && fps <= 60) return "~1–2% GPU · ~77 MB VRAM · recommended for 10 GB VRAM";
-  if (w <= 1920 && fps > 60) return "~2–3% GPU · ~110 MB VRAM · smooth high-FPS";
-  return "~2.5–4% GPU · ~150 MB VRAM · crisp 1440p";
+  if (w <= 1280 && fps <= 60) return "Estimated: ~0.5–1% GPU · ~55 MB added VRAM · ultra-light";
+  if (w <= 1920 && fps <= 60) return "Estimated: ~1–2% GPU · ~77 MB added VRAM · balanced for 10 GB VRAM";
+  if (w <= 1920 && fps > 60) return "Estimated: ~2–3% GPU · ~110 MB added VRAM · higher frame rate";
+  return "Estimated: ~2.5–4% GPU · ~150 MB added VRAM · 1440p";
 }
 
 function fmtSize(bytes: number): string {
@@ -172,8 +172,8 @@ export default function App() {
   const handleSaveConfig = async (next: SynthClipConfig) => {
     setConfig(next);
     try {
-      await invoke("save_config", { config: next });
-      showToast("Settings saved");
+      const message = await invoke<string>("save_config", { config: next });
+      showToast(message);
     } catch (e) {
       showToast(String(e));
     }
@@ -252,14 +252,14 @@ export default function App() {
   const selectedGameClips = useMemo(() => {
     if (!selectedGame) return [];
     const target = selectedGame.name.toLowerCase();
-    return clips.filter((clip) => {
-      const capturedFor = (clip.meta.game || "").toLowerCase();
-      return capturedFor === target || capturedFor.includes(target) || target.includes(capturedFor);
-    });
+    return clips.filter((clip) => (clip.meta.game || "").trim().toLowerCase() === target);
   }, [clips, selectedGame]);
   const otherClips = useMemo(
-    () => clips.filter((clip) => !clip.meta.game || clip.meta.game.trim().length === 0),
-    [clips]
+    () => clips.filter((clip) => {
+      const capturedFor = (clip.meta.game || "").trim().toLowerCase();
+      return !capturedFor || !games.some((game) => game.name.trim().toLowerCase() === capturedFor);
+    }),
+    [clips, games]
   );
   const browsingOther = selectedGameId === "__other__";
   const browserClips = browsingOther ? otherClips : selectedGameClips;
@@ -271,8 +271,11 @@ export default function App() {
   const replaySeconds = config?.replay_buffer_seconds ?? 120;
   const videoBytesPerSecond = (config?.bitrate_kbps ?? 16000) * 1000 / 8;
   const audioBytesPerSecond = 48_000 * 2 * 2 * 3;
+  const voiceSeconds = (config?.discord_buffer_minutes ?? 60) * 60;
   const estimatedReplayVideoBytes = videoBytesPerSecond * replaySeconds;
-  const estimatedReplayAudioBytes = audioBytesPerSecond * replaySeconds;
+  const oneTrackBytesPerSecond = 48_000 * 2 * 2;
+  const estimatedReplayAudioBytes = oneTrackBytesPerSecond * replaySeconds
+    + oneTrackBytesPerSecond * 2 * Math.max(0, voiceSeconds - replaySeconds);
   const estimatedFullSessionBytesPerHour = (videoBytesPerSecond + audioBytesPerSecond) * 3600;
 
   return (
@@ -302,7 +305,11 @@ export default function App() {
               {isRunning
                 ? status?.privacy_shield_active
                   ? "Privacy Shield"
-                  : "Recording Buffer"
+                  : status?.manual_recording
+                    ? "Full-Session Recording"
+                    : status?.state === "idle"
+                      ? "Waiting for enabled game"
+                      : "Recording Buffer"
                 : "Recorder Idle"}
             </span>
           </div>
@@ -368,7 +375,9 @@ export default function App() {
                 <div className="metric-value">{isRunning ? `${status?.fps.toFixed(1)} fps` : "Idle"}</div>
                 <div className="metric-sub">
                   {isRunning
-                    ? `${status?.encode_ms.toFixed(2)} ms/frame · ${status?.dropped_ticks} dropped`
+                    ? status?.state === "idle"
+                      ? "Waiting for an enabled game or manual recording"
+                      : `${status?.encode_ms.toFixed(2)} ms/frame · ${status?.dropped_ticks} dropped`
                     : "Click Start Recorder"}
                 </div>
               </div>
@@ -528,6 +537,7 @@ export default function App() {
           <ClipEditor
             clip={editingClip}
             initialTime={editorInitialTime}
+            autoLowLight={config?.auto_low_light_filter ?? false}
             onClose={() => setEditingClip(null)}
             onExported={() => {
               refreshClips();
@@ -705,6 +715,39 @@ export default function App() {
               </div>
               <div className="control-row">
                 <div className="control-label">
+                  <strong>Capture Resolution</strong>
+                  <small>{tradeoffText(config.width, config.height, config.fps)} · restart recorder to apply</small>
+                </div>
+                <select
+                  className="select"
+                  value={`${config.width}x${config.height}`}
+                  onChange={(e) => {
+                    const [width, height] = e.target.value.split("x").map(Number);
+                    handleSaveConfig({ ...config, width, height });
+                  }}
+                >
+                  <option value="1280x720">1280 × 720</option>
+                  <option value="1920x1080">1920 × 1080</option>
+                  <option value="2560x1440">2560 × 1440</option>
+                </select>
+              </div>
+              <div className="control-row">
+                <div className="control-label">
+                  <strong>Capture Frame Rate</strong>
+                  <small>Estimate is general; actual game impact depends on the game and system.</small>
+                </div>
+                <select
+                  className="select"
+                  value={config.fps}
+                  onChange={(e) => handleSaveConfig({ ...config, fps: Number(e.target.value) })}
+                >
+                  <option value={30}>30 FPS</option>
+                  <option value={60}>60 FPS</option>
+                  <option value={120}>120 FPS</option>
+                </select>
+              </div>
+              <div className="control-row">
+                <div className="control-label">
                   <strong>Bitrate (kbps)</strong>
                   <small>16000 kbps = 16 Mbps</small>
                 </div>
@@ -743,7 +786,7 @@ export default function App() {
                     <strong>~{fmtSize(estimatedReplayVideoBytes)}</strong>
                   </div>
                   <div>
-                    <span>Rolling audio</span>
+                  <span>Rolling audio + voice buffer</span>
                     <strong>up to ~{fmtSize(estimatedReplayAudioBytes)}</strong>
                   </div>
                   <div className="storage-estimate-total">
@@ -756,8 +799,8 @@ export default function App() {
                   </div>
                 </div>
                 <small>
-                  Based on {config.bitrate_kbps.toLocaleString()} kbps video and three 48 kHz stereo PCM audio tracks.
-                  Missing Game or Discord audio uses less space; actual video size varies with encoder output.
+                  Based on {config.bitrate_kbps.toLocaleString()} kbps video, one replay PCM track, and Discord/microphone PCM rings retained for {config.discord_buffer_minutes} minute(s).
+                  PCM voice storage is an interim implementation and uses substantially more disk than the planned Opus ring; actual video size varies with encoder output.
                 </small>
               </div>
               <div className="control-row">

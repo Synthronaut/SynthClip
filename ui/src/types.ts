@@ -120,7 +120,7 @@ export interface ClipEntry {
   auto_tags: ClipMarker[];
   peak_vram_mb: number;
   peak_gpu_temp_c: number;
-  peak_frame_time_ms: number;
+  peak_encode_latency_ms: number;
 }
 
 export interface TelemetrySample {
@@ -132,5 +132,5 @@ export interface TelemetrySample {
   gpu_temp_c: number;
   cpu_pct: number;
   ram_used_mb: number;
-  frame_time_ms: number;
+  encode_latency_ms: number;
 }

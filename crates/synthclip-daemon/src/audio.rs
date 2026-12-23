@@ -157,24 +157,59 @@ fn write_wav_header(writer: &mut impl Write, data_len: u32) -> Result<()> {
 }
 
 impl PcmRing {
-    pub fn new(seconds: u32, directory: PathBuf) -> Result<Self> {
+    pub fn new(seconds: u32, directory: PathBuf, preserve_existing: bool) -> Result<Self> {
         fs::create_dir_all(&directory)?;
-        for entry in fs::read_dir(&directory)? {
-            let entry = entry?;
-            if entry.path().extension().is_some_and(|ext| ext == "pcm") {
-                fs::remove_file(entry.path())?;
+        let active_path = directory.join("active.pcm");
+        let mut chunks = VecDeque::new();
+        let mut total_bytes = 0usize;
+        let mut next_chunk = 0u64;
+        if preserve_existing {
+            let mut old_chunks: Vec<PathBuf> = fs::read_dir(&directory)?
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path != &active_path && path.extension().is_some_and(|ext| ext == "pcm")
+                })
+                .collect();
+            next_chunk = old_chunks
+                .iter()
+                .filter_map(|path| path.file_stem()?.to_str()?.parse::<u64>().ok())
+                .max()
+                .map(|max| max.saturating_add(1))
+                .unwrap_or(0);
+            if active_path.exists() {
+                let closed_path = directory.join(format!("{:016}.pcm", next_chunk));
+                fs::rename(&active_path, &closed_path)?;
+                next_chunk += 1;
+                old_chunks.push(closed_path);
+            }
+            old_chunks.sort();
+            for path in old_chunks {
+                let size = fs::metadata(&path)?.len() as usize;
+                if size == 0 {
+                    let _ = fs::remove_file(path);
+                    continue;
+                }
+                chunks.push_back((path, size));
+                total_bytes = total_bytes.saturating_add(size);
+            }
+        } else {
+            for entry in fs::read_dir(&directory)? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|ext| ext == "pcm") {
+                    fs::remove_file(path)?;
+                }
             }
         }
-        let active_path = directory.join("active.pcm");
         let writer = BufWriter::with_capacity(256 * 1024, File::create(&active_path)?);
         let mut ring = Self {
             directory,
-            chunks: VecDeque::new(),
+            chunks,
             writer: Some(writer),
             active_path,
             active_bytes: 0,
-            next_chunk: 0,
-            total_bytes: 0,
+            next_chunk,
+            total_bytes,
             max_bytes: 0,
             chunk_bytes: 5 * TARGET_RATE as usize * BYTES_PER_FRAME,
             sample_rate: TARGET_RATE,
@@ -287,20 +322,28 @@ pub struct AudioCaptureManager {
 impl AudioCaptureManager {
     pub fn start(
         buffer_seconds: u32,
+        voice_buffer_seconds: u32,
         buffer_dir: PathBuf,
         mic_muted: Arc<AtomicBool>,
         game_pid: Arc<AtomicU32>,
         discord_pid: Arc<AtomicU32>,
     ) -> Result<Self> {
         let ring_s = buffer_seconds.clamp(1, 3600);
-        let game_ring = Arc::new(Mutex::new(PcmRing::new(ring_s, buffer_dir.join("game"))?));
-        let discord_ring = Arc::new(Mutex::new(PcmRing::new(
+        let voice_s = voice_buffer_seconds.clamp(ring_s, 3600);
+        let game_ring = Arc::new(Mutex::new(PcmRing::new(
             ring_s,
+            buffer_dir.join("game"),
+            false,
+        )?));
+        let discord_ring = Arc::new(Mutex::new(PcmRing::new(
+            voice_s,
             buffer_dir.join("discord"),
+            true,
         )?));
         let mic_ring = Arc::new(Mutex::new(PcmRing::new(
-            ring_s,
+            voice_s,
             buffer_dir.join("microphone"),
+            true,
         )?));
         let running = Arc::new(AtomicBool::new(true));
         let session = Arc::new(Mutex::new(None));
@@ -388,12 +431,36 @@ impl AudioCaptureManager {
         (has_game, has_discord, has_mic)
     }
 
-    pub fn resize_buffers(&self, seconds: u32) {
-        for ring in [&self.game_ring, &self.discord_ring, &self.mic_ring] {
+    pub fn resize_buffers(&self, seconds: u32, voice_seconds: u32) {
+        if let Ok(mut ring) = self.game_ring.lock() {
+            ring.resize(seconds.clamp(1, 3600));
+        }
+        for ring in [&self.discord_ring, &self.mic_ring] {
             if let Ok(mut ring) = ring.lock() {
-                ring.resize(seconds.clamp(1, 3600));
+                ring.resize(voice_seconds.clamp(1, 3600));
             }
         }
+    }
+
+    pub fn dump_voice_tracks(
+        &self,
+        discord_wav: &Path,
+        mic_wav: &Path,
+        duration_s: f64,
+    ) -> (bool, bool) {
+        let has_discord = self
+            .discord_ring
+            .lock()
+            .ok()
+            .and_then(|mut ring| ring.dump_wav(discord_wav, duration_s).ok())
+            .unwrap_or(false);
+        let has_mic = self
+            .mic_ring
+            .lock()
+            .ok()
+            .and_then(|mut ring| ring.dump_wav(mic_wav, duration_s).ok())
+            .unwrap_or(false);
+        (has_discord, has_mic)
     }
 
     pub fn start_manual_session(&self, directory: PathBuf) -> Result<()> {

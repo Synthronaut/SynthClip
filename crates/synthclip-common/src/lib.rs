@@ -201,7 +201,11 @@ pub fn default_discord_buffer_dir() -> PathBuf {
 /// Locates `ffmpeg.exe` (checks `D:\SynthClip\tools\ffmpeg\bin`, then PATH).
 pub fn find_ffmpeg() -> Option<PathBuf> {
     let candidates = [
-        default_root_dir().join("tools").join("ffmpeg").join("bin").join("ffmpeg.exe"),
+        default_root_dir()
+            .join("tools")
+            .join("ffmpeg")
+            .join("bin")
+            .join("ffmpeg.exe"),
         PathBuf::from(r"C:\SynthClip\tools\ffmpeg\bin\ffmpeg.exe"),
     ];
     for c in candidates {
@@ -266,7 +270,8 @@ pub struct TelemetrySample {
     pub gpu_temp_c: f32,
     pub cpu_pct: f32,
     pub ram_used_mb: f64,
-    pub frame_time_ms: f32,
+    #[serde(alias = "frame_time_ms")]
+    pub encode_latency_ms: f32,
 }
 
 /// Sidecar `<id>.meta.json` stored next to every saved clip.

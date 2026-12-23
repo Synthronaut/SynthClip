@@ -78,7 +78,7 @@ All core modules are now built and compiled in release mode:
   - **Stats** modal (SVG sparklines for VRAM GB, GPU Temp °C, and Frame Time ms + auto-tagged spike badges).
   - Game cards simplified to artwork + **Game size on disk** + **Clips size on disk** + single auto-record toggle (removed redundant `Record` pill & remove button).
   - Direct on-disk orphan Discard/Recover works even when the daemon is stopped; live GPU VRAM/temp/util always populates on the dashboard.
-- **Sample Clip for Testing:** `D:\SynthClip\clips\sample_star_citizen\` contains a 2-minute demo `.mp4` with distinct Game, Discord, and Microphone streams, 2 bookmarks, and a 120s 1 Hz telemetry sidecar with a VRAM climb and 2 frame-time spikes. The old mixed/silent demo was replaced; a backup of the original media remains alongside it.
+- **Sample Clip for UI Testing:** `D:\SynthClip\clips\sample_star_citizen\` contains a 2-minute editor fixture with separate generated Game/Discord audio streams, a silent microphone stream, 2 bookmarks, and a synthetic 120s telemetry sidecar. It is not a real gameplay capture or performance benchmark.
 - **Visual Clip Editor (`ui/src/ClipEditor.tsx`):**
   - Full-bleed live `<video>` playback inside WebView2 via Tauri `protocol-asset` (`convertFileSrc`), Spacebar play/pause, Left/Right seek, Skip ±5s, live preview of filters/fades/motion/aspect crop/animated text overlays.
   - Current layout places a full-width 16:9 preview and timeline above the editor tools. Preview playback has its own seek bar; the translucent dotted compare divider is only rendered for active visual edits. The editor Contact Sheet action and redundant per-track range-add buttons were removed. Censor blocks on the timeline can be selected, dragged, edge-resized, and deleted with right-click or Delete.
@@ -98,3 +98,31 @@ All core modules are now built and compiled in release mode:
 - Replaced the audio replay rings with rotating, bounded PCM chunks under `<buffer_dir>\audio_ring\{game,discord,microphone}`. Replay audio is written to the configured buffer drive and pruned to the configured window; Settings now exposes 1–60 minutes.
 - Settings now recalculates rolling video, maximum three-track PCM audio, total replay-buffer, and per-hour full-session storage estimates from the current bitrate and replay-window values. The editor’s export estimate follows trim duration and playback speed.
 - These rolling audio chunks are PCM, not the Opus-compressed 60-minute Discord/Mic ring described in the target architecture. Compression and always-on voice-only capture remain separate work; this change corrects replay storage and removes the unrelated 10-minute UI limit.
+
+---
+
+## Remediation Pass — Source Fixes and Build Verification
+
+### Completed in this pass
+- Per-game `Record / Ignore` now gates video capture. Full-session recording remains an explicit override. The optional privacy shield pauses the game capture when its process is no longer foreground, and `crash_grace_seconds` retains the replay buffer for the configured period after the game exits.
+- Game process discovery now builds one process-name map per refresh instead of taking a process snapshot once per configured game. Changes to game profiles and voice/recovery settings reload in the running daemon.
+- Discord and microphone audio rings now retain the configured independent voice-buffer duration (default 60 minutes), survive daemon restarts, and are exported without mixing in game audio. They remain PCM; this can use about 1.38 GB for a full hour of Discord plus microphone audio and does not meet the planned 30–40 MB Opus target.
+- CLI clip discovery now walks the nested game/clip directory structure. CLI music edits now mix music with source audio, and Fireshare publish uses the documented upload-token route, derives the Fireshare video URL from its documented ID format, copies the URL to the Windows clipboard, and records it in clip metadata when available.
+- Telemetry now calls the recorded metric **encoder latency**. The UI no longer presents encoder call duration as game frame time or auto-tags it as an in-game stutter. ETW game frame-time collection remains unimplemented.
+- The game browser no longer puts unassociated clips in every game collection. The global Auto Low-Light setting now runs the editor’s brightness analysis when a clip is opened.
+- Encoder setting saves now tell the user when a recorder restart is required. Daemon discovery no longer depends on a hardcoded user checkout path.
+
+### Verification
+- `cargo check --workspace` — passed.
+- `cargo test --workspace` — passed (1 existing NVENC ABI-layout test; no new automated test coverage was added).
+- `npm run build` — passed.
+- `npm run tauri build` — passed to an isolated target at `target/verify-ui/release/synthclip-ui.exe`. The normal release executable was already running and was left open.
+- The UI and CLI were not used to upload a clip to Fireshare because no upload token is configured in the repository. Oracle public root was reachable with HTTP 200; this does not verify token upload or Discord playback.
+
+### Remaining acceptance gates
+- Run the gameplay performance benchmark in Star Citizen and Tarkov. The target FPS/VRAM criteria have not been measured in this pass.
+- Implement and measure the Opus voice ring to replace high-volume PCM storage.
+- Add ETW game frame-time collection, audio-level peak timestamps for CLI inspection, and complete end-to-end Fireshare upload/share verification with a configured token.
+- Steam game profiles without executable names still rely on foreground title matching. Process-path based identification and packaging the daemon beside a distributable UI installer remain unfinished.
+- No Pira integration exists in this repository; the user confirmed they do not know what Pira is, so Oracle Fireshare remains the only server integration.
+- The available `sample_star_citizen` metadata identifies its Game audio as generated ambience and its microphone lane as silent. It is an editor/demo fixture, not a real gameplay/audio validation clip; its synthetic VRAM timeline is also not benchmark evidence.

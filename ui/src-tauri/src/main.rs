@@ -42,7 +42,7 @@ struct ClipEntry {
     auto_tags: Vec<ClipMarker>,
     peak_vram_mb: f64,
     peak_gpu_temp_c: f32,
-    peak_frame_time_ms: f32,
+    peak_encode_latency_ms: f32,
 }
 
 #[derive(Serialize)]
@@ -54,14 +54,15 @@ struct AppOverview {
 }
 
 fn find_daemon_exe() -> Option<PathBuf> {
-    let candidates = [
-        PathBuf::from(r"C:\Users\Dev\Documents\SynthClip\target\release\synthclip-daemon.exe"),
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("synthclip-daemon.exe")))
-            .unwrap_or_default(),
-    ];
-    candidates.into_iter().find(|p| p.exists())
+    let current_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let mut candidates = vec![current_dir.join("synthclip-daemon.exe")];
+    let mut ancestor = Some(current_dir.as_path());
+    while let Some(dir) = ancestor {
+        candidates.push(dir.join("target").join("release").join("synthclip-daemon.exe"));
+        candidates.push(dir.join("synthclip-daemon.exe"));
+        ancestor = dir.parent();
+    }
+    candidates.into_iter().find(|path| path.is_file())
 }
 
 fn count_orphaned_segments(buffer_dir: &Path) -> usize {
@@ -111,18 +112,18 @@ fn analyze_telemetry(clip_dir: &Path, meta: &ClipMeta) -> (Vec<ClipMarker>, f64,
     let mut tags = Vec::new();
     let mut peak_vram = 0.0f64;
     let mut peak_temp = 0.0f32;
-    let mut peak_ft = 0.0f32;
+    let mut peak_encode_latency = 0.0f32;
     let Some(ref tf) = meta.telemetry_file else {
-        return (tags, peak_vram, peak_temp, peak_ft);
+        return (tags, peak_vram, peak_temp, peak_encode_latency);
     };
     let Ok(file) = File::open(clip_dir.join(tf)) else {
-        return (tags, peak_vram, peak_temp, peak_ft);
+        return (tags, peak_vram, peak_temp, peak_encode_latency);
     };
     for line in BufReader::new(file).lines().flatten() {
         if let Ok(s) = serde_json::from_str::<TelemetrySample>(&line) {
             peak_vram = peak_vram.max(s.vram_used_mb);
             peak_temp = peak_temp.max(s.gpu_temp_c);
-            peak_ft = peak_ft.max(s.frame_time_ms);
+            peak_encode_latency = peak_encode_latency.max(s.encode_latency_ms);
             if s.vram_used_mb >= 9500.0 && tags.len() < 12 {
                 tags.push(ClipMarker {
                     offset_seconds: s.offset_seconds,
@@ -130,16 +131,9 @@ fn analyze_telemetry(clip_dir: &Path, meta: &ClipMeta) -> (Vec<ClipMarker>, f64,
                     note: format!("VRAM {:.1} GB (near 10 GB limit)", s.vram_used_mb / 1024.0),
                 });
             }
-            if s.frame_time_ms > 50.0 && tags.len() < 12 {
-                tags.push(ClipMarker {
-                    offset_seconds: s.offset_seconds,
-                    kind: "frame_spike".to_string(),
-                    note: format!("Frame spike {:.1} ms", s.frame_time_ms),
-                });
-            }
         }
     }
-    (tags, peak_vram, peak_temp, peak_ft)
+    (tags, peak_vram, peak_temp, peak_encode_latency)
 }
 
 #[tauri::command]
@@ -186,9 +180,21 @@ fn get_overview() -> AppOverview {
 #[tauri::command]
 fn save_config(config: SynthClipConfig) -> Result<String, String> {
     let path = default_config_path();
+    let previous = SynthClipConfig::load_or_default(Some(&path)).unwrap_or_default();
+    let restart_required = previous.codec != config.codec
+        || previous.preset != config.preset
+        || previous.width != config.width
+        || previous.height != config.height
+        || previous.fps != config.fps
+        || previous.bitrate_kbps != config.bitrate_kbps
+        || previous.monitor_index != config.monitor_index;
     config.save_to(&path)?;
     let _ = send_daemon_command("reload_config");
-    Ok("Saved configuration".to_string())
+    Ok(if restart_required {
+        "Saved. Restart the recorder to apply codec, preset, bitrate, resolution, FPS, or monitor changes.".to_string()
+    } else {
+        "Saved configuration".to_string()
+    })
 }
 
 #[tauri::command]
@@ -340,7 +346,7 @@ fn list_clips() -> Vec<ClipEntry> {
                         if meta.folder.trim().is_empty() {
                             meta.folder = game_label;
                         }
-                        let (auto_tags, peak_vram_mb, peak_gpu_temp_c, peak_frame_time_ms) =
+                        let (auto_tags, peak_vram_mb, peak_gpu_temp_c, peak_encode_latency_ms) =
                             analyze_telemetry(&dir, &meta);
                         let video_path = dir.join(&meta.video_file).to_string_lossy().to_string();
                         entries.push(ClipEntry {
@@ -350,7 +356,7 @@ fn list_clips() -> Vec<ClipEntry> {
                             auto_tags,
                             peak_vram_mb,
                             peak_gpu_temp_c,
-                            peak_frame_time_ms,
+                            peak_encode_latency_ms,
                         });
                     }
                 }
