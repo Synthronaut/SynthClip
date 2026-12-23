@@ -19,7 +19,6 @@ import {
   Trash2,
   Upload,
   AlertTriangle,
-  Headphones,
   X,
 } from "lucide-react";
 import appIcon from "./assets/icon.png";
@@ -270,13 +269,11 @@ export default function App() {
   const vramTotalGb = status && status.vram_total_mb > 0 ? status.vram_total_mb / 1024 : 10;
   const replaySeconds = config?.replay_buffer_seconds ?? 120;
   const videoBytesPerSecond = (config?.bitrate_kbps ?? 16000) * 1000 / 8;
-  const audioBytesPerSecond = 48_000 * 2 * 2 * 3;
-  const voiceSeconds = (config?.discord_buffer_minutes ?? 60) * 60;
+  const sessionAudioBytesPerSecond = 48_000 * 2 * 2 * 3;
   const estimatedReplayVideoBytes = videoBytesPerSecond * replaySeconds;
-  const oneTrackBytesPerSecond = 48_000 * 2 * 2;
-  const estimatedReplayAudioBytes = oneTrackBytesPerSecond * replaySeconds
-    + oneTrackBytesPerSecond * 2 * Math.max(0, voiceSeconds - replaySeconds);
-  const estimatedFullSessionBytesPerHour = (videoBytesPerSecond + audioBytesPerSecond) * 3600;
+  const oneTrackBytesPerSecond = 32_000 / 8;
+  const estimatedReplayAudioBytes = oneTrackBytesPerSecond * replaySeconds * 3;
+  const estimatedFullSessionBytesPerHour = (videoBytesPerSecond + sessionAudioBytesPerSecond) * 3600;
 
   return (
     <div className="app-shell">
@@ -437,11 +434,6 @@ export default function App() {
                   <span>{status?.mic_muted ? "Unmute Mic" : "Mute Mic"}</span>
                   <small>Alt + Num 4</small>
                 </button>
-                <button className="action-tile" disabled={!isRunning} onClick={() => handleCmd("dump_discord", "Discord buffer requested")}>
-                  <Headphones size={18} color="#6c63ff" />
-                  <span>Save Discord</span>
-                  <small>Alt + Num 5</small>
-                </button>
                 <button className="action-tile" disabled={!isRunning} onClick={() => handleCmd("tag_issue", "Hardware issue tagged")}>
                   <AlertTriangle size={18} color="#f5b942" />
                   <span>Tag Stutter</span>
@@ -520,7 +512,6 @@ export default function App() {
                     <div className="hotkey-item"><span>Bookmark</span><span className="kbd">Alt+Num2</span></div>
                     <div className="hotkey-item"><span>Full-Session Record / Save</span><span className="kbd">Alt+Num3</span></div>
                     <div className="hotkey-item"><span>Mute Mic</span><span className="kbd">Alt+Num4</span></div>
-                    <div className="hotkey-item"><span>Discord Audio</span><span className="kbd">Alt+Num5</span></div>
                     <div className="hotkey-item"><span>Tag Stutter</span><span className="kbd">Alt+Num6</span></div>
                     <div className="hotkey-item" style={{ gridColumn: "span 2" }}>
                       <span>Emergency Kill Switch (releases 100% GPU)</span>
@@ -786,7 +777,7 @@ export default function App() {
                     <strong>~{fmtSize(estimatedReplayVideoBytes)}</strong>
                   </div>
                   <div>
-                  <span>Rolling audio + voice buffer</span>
+                  <span>Rolling audio (3 tracks)</span>
                     <strong>up to ~{fmtSize(estimatedReplayAudioBytes)}</strong>
                   </div>
                   <div className="storage-estimate-total">
@@ -799,8 +790,7 @@ export default function App() {
                   </div>
                 </div>
                 <small>
-                  Based on {config.bitrate_kbps.toLocaleString()} kbps video, one replay PCM track, and Discord/microphone PCM rings retained for {config.discord_buffer_minutes} minute(s).
-                  PCM voice storage is an interim implementation and uses substantially more disk than the planned Opus ring; actual video size varies with encoder output.
+                  Replay audio uses three 32 kbps Opus tracks (game, optional Discord comms, and microphone) during gameplay or manual recording. Full-session capture temporarily writes PCM WAV tracks before muxing; its estimate reflects that peak working storage. Actual video size varies with encoder output.
                 </small>
               </div>
               <div className="control-row">

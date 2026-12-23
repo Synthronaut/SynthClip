@@ -58,7 +58,7 @@ Confirm <2% FPS loss and stable 10 GB VRAM before starting Phase 6 UI work.
 
 ## Next Step: Phase 3–6 Build Complete (Ready for Live Desktop & *Star Citizen* Testing)
 All core modules are now built and compiled in release mode:
-- **`synthclip-daemon.exe`** (`target/release/synthclip-daemon.exe`): Silent headless Windows tray daemon (`windows_subsystem = "windows"`, zero console window!), custom system tray icon (`assets/synthclip.ico`), zero-copy DXGI → D3D11 VideoProcessor (NV12) → NVENC (`Look-ahead` and `PVT/AQ` hard-disabled, `P1–P4`), 5s segmented ring buffer on `D:\SynthClip\buffer`, crash-orphan preservation & recovery (`orphaned/`), automatic zero-reencode FFmpeg `.mp4` remux (`D:\SynthClip\tools\ffmpeg\bin\ffmpeg.exe`), 1 Hz NVML + RAM/CPU telemetry sidecar (`.telemetry.jsonl`), Alt-Tab Privacy Shield, file-based command mailbox (`D:\SynthClip\cmd\`), live `status.json` heartbeat, and all 7 global hotkeys (`Alt + Num 1–6`, `Alt + Num 0`).
+- **`synthclip-daemon.exe`** (`target/release/synthclip-daemon.exe`): Silent headless Windows tray daemon (`windows_subsystem = "windows"`, zero console window!), custom system tray icon (`assets/synthclip.ico`), zero-copy DXGI → D3D11 VideoProcessor (NV12) → NVENC (`Look-ahead` and `PVT/AQ` hard-disabled, `P1–P4`), 5s segmented ring buffer on `D:\SynthClip\buffer`, crash-orphan preservation & recovery (`orphaned/`), automatic zero-reencode FFmpeg `.mp4` remux (`D:\SynthClip\tools\ffmpeg\bin\ffmpeg.exe`), 1 Hz NVML + RAM/CPU telemetry sidecar (`.telemetry.jsonl`), Alt-Tab Privacy Shield, file-based command mailbox (`D:\SynthClip\cmd\`), live `status.json` heartbeat, and gameplay hotkeys for replay, bookmarks, manual recording, mic mute, issue tags, and emergency stop.
 - **`synthclip.exe`** (`target/release/synthclip.exe`): AI-native CLI bridge (`list`, `inspect` with VRAM ≥ 9.5 GB & > 50 ms frame-spike auto-tagging, `frames` contact sheet, `edit` trim/music mix, `publish` Fireshare upload, `daemon` controls). See [AGENTS.md](AGENTS.md).
 - **`synthclip-ui.exe`** (`ui/src-tauri/target/release/synthclip-ui.exe`): Dark-mode Tauri v2 + React + TypeScript desktop UI with Capture Dashboard, live telemetry cards, orphaned-chunk recovery banner, game-first collections (opening a game replaces the grid with that game's clips), renameable game-and-time clip names, independent timeline lanes, and Settings. Exits cleanly when closed while the tray daemon stays lightweight if started. This supersedes the earlier “Clip Library / Last 30s” description.
 - **Shortcuts:** Desktop (`C:\Users\Dev\Desktop\SynthClip.lnk`) and Start Menu (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\SynthClip.lnk`) both launch `synthclip-ui.exe` with `assets/synthclip.ico`.
@@ -67,7 +67,7 @@ All core modules are now built and compiled in release mode:
 - **Native WASAPI Multi-Track Audio** ([audio.rs](crates/synthclip-daemon/src/audio.rs)):
   - Zero-virtual-cable desktop/Discord loopback (`eRender` + `AUDCLNT_STREAMFLAGS_LOOPBACK`) and independent microphone capture (`eCapture`) respecting live `Alt + Num 4` mic mute.
   - The initial implementation muxed Game and Discord together on Track 1; that did not meet the design requirement and is superseded by independent process-loopback tracks for Game and Discord, plus a separate microphone track when those sources are available. The demo clip has separate Game, Discord, and Microphone streams.
-  - `Alt + Num 5` (*Save Discord*) exports rolling desktop + mic audio straight to `D:\SynthClip\clips\voice_<timestamp>\voice_<timestamp>.mp3`.
+  - The old `Alt + Num 5` standalone voice export was removed. Discord is now an optional comms track inside gameplay and manual session clips.
 
 - **Dynamic System Tray Icon** ([tray.rs](crates/synthclip-daemon/src/tray.rs)): swaps between coral (recording), amber (privacy shield paused), and slate (mic muted).
 - **Automatic Game Detection & Real Artwork** (`ui/src-tauri/src/main.rs`, `ui/public/covers/`):
@@ -93,11 +93,11 @@ All core modules are now built and compiled in release mode:
   - **Auto Low-Light Boost** (`analyze_clip_brightness` via FFmpeg `signalstats` `YAVG`) with reduced gentle starting values, lighter Night Boost and Ultra Dark presets, and a resettable live Gamma slider (`0.50–2.50`) with an SVG `<feComponentTransfer>` real-time preview. Source/look comparison is hidden until a visual edit is active and the preview divider is draggable.
   - Added global **Auto Low-Light Filter** toggle in **Settings**.
 
-### Replay Buffer Storage Correction
-- The design specifies NVMe-backed rolling capture. Video was already disk-buffered, but replay audio had been held in three in-memory PCM rings and capped at 600 seconds.
-- Replaced the audio replay rings with rotating, bounded PCM chunks under `<buffer_dir>\audio_ring\{game,discord,microphone}`. Replay audio is written to the configured buffer drive and pruned to the configured window; Settings now exposes 1–60 minutes.
-- Settings now recalculates rolling video, maximum three-track PCM audio, total replay-buffer, and per-hour full-session storage estimates from the current bitrate and replay-window values. The editor’s export estimate follows trim duration and playback speed.
-- These rolling audio chunks are PCM, not the Opus-compressed 60-minute Discord/Mic ring described in the target architecture. Compression and always-on voice-only capture remain separate work; this change corrects replay storage and removes the unrelated 10-minute UI limit.
+### Replay Audio Storage Correction
+- Rolling audio uses rotating 32 kbps Opus chunks under `<buffer_dir>\audio_ring\{game,discord,microphone}` and follows the configured 1–60 minute gameplay replay window.
+- Discord and microphone tracks are captured only while gameplay or an explicit manual session is active. There is no standalone voice recorder or independent Discord buffer.
+- Saved clips export independent Game, optional Discord, and microphone tracks. Full-session capture temporarily writes WAV audio tracks before muxing.
+- The Settings estimate includes all three rolling Opus tracks; the editor export estimate follows trim duration and playback speed.
 
 ---
 
@@ -106,7 +106,7 @@ All core modules are now built and compiled in release mode:
 ### Completed in this pass
 - Per-game `Record / Ignore` now gates video capture. Full-session recording remains an explicit override. The optional privacy shield pauses the game capture when its process is no longer foreground, and `crash_grace_seconds` retains the replay buffer for the configured period after the game exits.
 - Game process discovery now builds one process-name map per refresh instead of taking a process snapshot once per configured game. Changes to game profiles and voice/recovery settings reload in the running daemon.
-- Discord and microphone audio rings now retain the configured independent voice-buffer duration (default 60 minutes), survive daemon restarts, and are exported without mixing in game audio. They remain PCM; this can use about 1.38 GB for a full hour of Discord plus microphone audio and does not meet the planned 30–40 MB Opus target.
+- Discord comms and microphone are optional gameplay audio tracks. Their rings now follow the replay window and use 32 kbps Opus chunks, eliminating the standalone 60-minute voice buffer that could consume about 1.38 GB/hour as PCM.
 - CLI clip discovery now walks the nested game/clip directory structure. CLI music edits now mix music with source audio, and Fireshare publish uses the documented upload-token route, derives the Fireshare video URL from its documented ID format, copies the URL to the Windows clipboard, and records it in clip metadata when available.
 - Telemetry now calls the recorded metric **encoder latency**. The UI no longer presents encoder call duration as game frame time or auto-tags it as an in-game stutter. ETW game frame-time collection remains unimplemented.
 - The game browser no longer puts unassociated clips in every game collection. The global Auto Low-Light setting now runs the editor’s brightness analysis when a clip is opened.

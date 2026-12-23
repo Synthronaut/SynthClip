@@ -394,15 +394,10 @@ fn run_daemon() -> Result<()> {
     let mut telemetry = TelemetryCollector::new();
     let mic_muted_flag = Arc::new(AtomicBool::new(false));
     let mut game_state = configured_game(&cfg);
-    let game_pid = Arc::new(AtomicU32::new(
-        game_state.as_ref().map(|g| g.0).unwrap_or(0),
-    ));
-    let discord_pid = Arc::new(AtomicU32::new(
-        process_id_by_exe("Discord.exe").unwrap_or(0),
-    ));
+    let game_pid = Arc::new(AtomicU32::new(0));
+    let discord_pid = Arc::new(AtomicU32::new(0));
     let mut audio_mgr = audio::AudioCaptureManager::start(
         cfg.replay_buffer_seconds,
-        cfg.discord_buffer_minutes.saturating_mul(60),
         cfg.buffer_dir.join("audio_ring"),
         mic_muted_flag.clone(),
         game_pid.clone(),
@@ -460,7 +455,6 @@ fn run_daemon() -> Result<()> {
                 "bookmark" => pending_events.push(HotkeyEvent::Bookmark),
                 "toggle_manual" => pending_events.push(HotkeyEvent::ToggleManual),
                 "toggle_mic" => pending_events.push(HotkeyEvent::ToggleMic),
-                "dump_discord" => pending_events.push(HotkeyEvent::DumpDiscord),
                 "tag_issue" => pending_events.push(HotkeyEvent::TagIssue),
                 "quit" => pending_events.push(HotkeyEvent::KillSwitch),
                 "recover_orphans" => match ring.recover_orphans() {
@@ -485,15 +479,11 @@ fn run_daemon() -> Result<()> {
                         cfg.chimes_enabled = new_cfg.chimes_enabled;
                         cfg.games = new_cfg.games;
                         cfg.crash_grace_seconds = new_cfg.crash_grace_seconds;
-                        cfg.discord_buffer_minutes = new_cfg.discord_buffer_minutes.clamp(1, 60);
                         cfg.replay_buffer_seconds = new_cfg
                             .replay_buffer_seconds
                             .clamp(cfg.segment_seconds, 3600.max(cfg.segment_seconds));
                         ring.set_max_window_seconds(cfg.replay_buffer_seconds);
-                        audio_mgr.resize_buffers(
-                            cfg.replay_buffer_seconds,
-                            cfg.discord_buffer_minutes.saturating_mul(60),
-                        );
+                        audio_mgr.resize_buffers(cfg.replay_buffer_seconds);
                         info!(
                             "Config reloaded (privacy_shield={}, telemetry={})",
                             cfg.privacy_shield_enabled, cfg.telemetry_enabled
@@ -590,69 +580,6 @@ fn run_daemon() -> Result<()> {
                     mic_muted_flag.store(mic_muted, Ordering::SeqCst);
                     info!("Mic track muted: {mic_muted}");
                     chimes::play_mic_toggle(cfg.chimes_enabled);
-                }
-                HotkeyEvent::DumpDiscord => {
-                    let stamp = Utc::now().format("%Y%m%d_%H%M%S");
-                    let out_dir = cfg.clips_dir.join(format!("voice_{stamp}"));
-                    let _ = fs::create_dir_all(&out_dir);
-                    let d_wav = out_dir.join("_discord.wav");
-                    let m_wav = out_dir.join("_mic.wav");
-                    let (hd, hm) = audio_mgr.dump_voice_tracks(
-                        &d_wav,
-                        &m_wav,
-                        (cfg.discord_buffer_minutes * 60) as f64,
-                    );
-                    if hd || hm {
-                        if let Some(ffmpeg) = synthclip_common::find_ffmpeg() {
-                            let mp3 = out_dir.join(format!("voice_{stamp}.mp3"));
-                            let mut cmd = std::process::Command::new(ffmpeg);
-                            cmd.args(["-y", "-loglevel", "error"]);
-                            let mut inputs = 0usize;
-                            if hd {
-                                cmd.arg("-i").arg(&d_wav);
-                                inputs += 1;
-                            }
-                            if hm {
-                                cmd.arg("-i").arg(&m_wav);
-                                inputs += 1;
-                            }
-                            if inputs > 1 {
-                                let labels = (0..inputs)
-                                    .map(|i| format!("[{i}:a:0]"))
-                                    .collect::<String>();
-                                cmd.args([
-                                    "-filter_complex",
-                                    &format!("{labels}amix=inputs={inputs}:duration=longest"),
-                                    "-b:a",
-                                    "128k",
-                                ]);
-                            } else {
-                                cmd.args(["-b:a", "128k"]);
-                            }
-                            let result = cmd.arg(&mp3).status();
-                            let _ = fs::remove_file(&d_wav);
-                            let _ = fs::remove_file(&m_wav);
-                            if matches!(result, Ok(status) if status.success()) && mp3.exists() {
-                                last_saved_clip = Some(format!("voice_{stamp}.mp3"));
-                                info!("Saved Discord/voice buffer -> {}", mp3.display());
-                                chimes::play_saved(cfg.chimes_enabled);
-                            } else {
-                                last_error = Some(
-                                    "FFmpeg failed to create the Discord voice export".to_string(),
-                                );
-                                chimes::play_error(cfg.chimes_enabled);
-                            }
-                        } else {
-                            last_error = Some(
-                                "ffmpeg.exe not found; cannot export the Discord voice buffer"
-                                    .to_string(),
-                            );
-                            chimes::play_error(cfg.chimes_enabled);
-                        }
-                    } else {
-                        warn!("No audio buffered yet for Discord dump");
-                        chimes::play_error(cfg.chimes_enabled);
-                    }
                 }
                 HotkeyEvent::TagIssue => {
                     ring.tag_hardware_issue("User-tagged stutter / hardware issue (Alt+Num6)");
@@ -778,8 +705,25 @@ fn run_daemon() -> Result<()> {
                 game_state.as_ref().map(|g| g.0).unwrap_or(0),
                 Ordering::Relaxed,
             );
+            let audio_active = manual_recording
+                || (game_state.is_some()
+                    && !(cfg.privacy_shield_enabled
+                        && game_state.as_ref().is_some_and(|game| !game.2)));
+            audio_mgr.set_capture_active(audio_active);
+            game_pid.store(
+                if audio_active {
+                    game_state.as_ref().map(|game| game.0).unwrap_or(0)
+                } else {
+                    0
+                },
+                Ordering::Relaxed,
+            );
             discord_pid.store(
-                process_id_by_exe("Discord.exe").unwrap_or(0),
+                if audio_active {
+                    process_id_by_exe("Discord.exe").unwrap_or(0)
+                } else {
+                    0
+                },
                 Ordering::Relaxed,
             );
             let elapsed_s = last_status_at.elapsed().as_secs_f64().max(0.001);

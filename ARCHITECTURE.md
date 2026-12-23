@@ -32,8 +32,9 @@
   - Native Windows **WASAPI Process Loopback** (`AUDIOCLNT_ACTIVATION_TYPE_PROCESS_LOOPBACK`).
   - Auto-detects active audio processes and writes **independent audio tracks** into a single `.mkv` / fragmented `.mp4` container (Game, Discord, and Mic each have their own editable audio track).
   - Because capture is process-scoped, the daemon's own hotkey audio chimes are **never** recorded.
-- **Independent Discord Voice Buffer:**
-  - Separate, always-available rolling **60-minute Opus audio ring buffer** (~30–40 MB on disk) capturing Discord + Mic even when no game is running and video capture is off.
+- **Gameplay Audio Tracks:**
+  - Game, optional Discord comms, and microphone are independent editable tracks recorded only while a game is enabled or a manual session is explicitly active.
+  - Each track follows the configured gameplay replay window and is stored as rotating 32 kbps Opus chunks; exported clips decode to standard audio tracks.
 - **Crash & Reboot Persistence (Segmented Disk Ring Buffer):**
   - Store rolling replay buffer on **NVMe #2** (separate from the game installation drive) as 5–10 second fragmented chunks.
   - On game close or crash: **freeze the ring buffer** for a configurable grace period (default: 5 minutes) so the user can still trigger Save.
@@ -49,7 +50,6 @@
   - `Alt + Num 2`: Drop Bookmark (append timestamp to `.meta.json`).
   - `Alt + Num 3`: Toggle Manual Continuous Recording; stopping finalizes the whole session as a saved clip.
   - `Alt + Num 4`: Mute/Unmute Mic Track (does not mute Discord).
-  - `Alt + Num 5`: Dump last 60 minutes of Discord + Mic audio buffer.
   - `Alt + Num 6`: Tag Hardware Issue / Stutter (append timestamp to `.meta.json`).
   - `Alt + Num 0`: Emergency Kill Switch (immediately tear down capture pipeline & release 100% GPU/NVENC resources).
 
@@ -124,10 +124,10 @@ SynthClip/
 - Implement `Alt + Num 1` (Save) and `Alt + Num 0` (Kill Switch) with subtle chimes.
 - **Exit Criteria:** Benchmark inside *Star Citizen*; confirm <2% FPS loss and stable 10GB VRAM usage before writing UI code.
 
-### Phase 3: Multi-Track Audio, Crash Recovery & Discord Buffer
+### Phase 3: Multi-Track Gameplay Audio & Crash Recovery
 - Add WASAPI Process Loopback for independent Game / Discord / Mic tracks.
 - Add crash freeze grace period (5 min) + reboot orphan chunk recovery.
-- Add independent 60-minute Opus Discord voice buffer (`Alt + Num 5`) and Alt-Tab Privacy Shield.
+- Capture Discord comms only as an optional independent audio track during gameplay or manual recording; apply the Alt-Tab Privacy Shield to audio capture too.
 
 ### Phase 4: Telemetry Sidecar & Auto-Tagger
 - Add optional 1 Hz NVML + ETW telemetry logger to `.telemetry.jsonl`.

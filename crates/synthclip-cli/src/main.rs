@@ -80,7 +80,6 @@ enum DaemonAction {
     TagIssue,
     ToggleMic,
     ToggleManual,
-    DumpDiscord,
     RecoverOrphans,
     DiscardOrphans,
     Quit,
@@ -462,9 +461,6 @@ fn main() -> Result<()> {
             }
             DaemonAction::ToggleManual => {
                 send_daemon_command("toggle_manual").map_err(anyhow::Error::msg)?
-            }
-            DaemonAction::DumpDiscord => {
-                send_daemon_command("dump_discord").map_err(anyhow::Error::msg)?
             }
             DaemonAction::RecoverOrphans => {
                 send_daemon_command("recover_orphans").map_err(anyhow::Error::msg)?

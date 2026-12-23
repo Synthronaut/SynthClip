@@ -98,8 +98,6 @@ pub struct SynthClipConfig {
     pub auto_low_light_filter: bool,
     /// Seconds to keep the rolling ring buffer frozen after a game closes/crashes.
     pub crash_grace_seconds: u32,
-    /// Rolling Discord voice audio buffer window in minutes.
-    pub discord_buffer_minutes: u32,
     /// Self-hosted Fireshare server URL for clip uploads.
     pub fireshare_url: String,
     /// Optional Fireshare username for uploads.
@@ -130,7 +128,6 @@ impl Default for SynthClipConfig {
             telemetry_enabled: true,
             auto_low_light_filter: false,
             crash_grace_seconds: 300,
-            discord_buffer_minutes: 60,
             fireshare_url: "https://synthclip.158-101-88-35.sslip.io".to_string(),
             fireshare_username: "admin".to_string(),
             steamgriddb_api_key: String::new(),

@@ -31,7 +31,6 @@ const ID_OPEN_UI: usize = 1001;
 const ID_SAVE_REPLAY: usize = 1002;
 const ID_BOOKMARK: usize = 1003;
 const ID_TOGGLE_MIC: usize = 1004;
-const ID_DUMP_DISCORD: usize = 1005;
 const ID_TAG_ISSUE: usize = 1006;
 const ID_OPEN_CLIPS: usize = 1007;
 const ID_KILL_QUIT: usize = 1099;
@@ -169,11 +168,6 @@ unsafe extern "system" fn tray_wnd_proc(
                         let _ = tx.send(HotkeyEvent::ToggleMic);
                     }
                 }
-                ID_DUMP_DISCORD => {
-                    if let Some(tx) = TRAY_TX.get() {
-                        let _ = tx.send(HotkeyEvent::DumpDiscord);
-                    }
-                }
                 ID_TAG_ISSUE => {
                     if let Some(tx) = TRAY_TX.get() {
                         let _ = tx.send(HotkeyEvent::TagIssue);
@@ -225,7 +219,6 @@ unsafe fn show_context_menu(hwnd: HWND) {
     let _ = AppendMenuW(menu, MF_STRING, ID_SAVE_REPLAY, w!("Save Replay  (Alt+Num1)"));
     let _ = AppendMenuW(menu, MF_STRING, ID_BOOKMARK, w!("Drop Bookmark  (Alt+Num2)"));
     let _ = AppendMenuW(menu, MF_STRING, ID_TOGGLE_MIC, w!("Mute / Unmute Mic  (Alt+Num4)"));
-    let _ = AppendMenuW(menu, MF_STRING, ID_DUMP_DISCORD, w!("Save Discord Voice  (Alt+Num5)"));
     let _ = AppendMenuW(menu, MF_STRING, ID_TAG_ISSUE, w!("Tag Stutter / Issue  (Alt+Num6)"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, ID_OPEN_CLIPS, w!("Open Clips Folder"));

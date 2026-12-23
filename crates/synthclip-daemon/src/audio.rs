@@ -2,8 +2,8 @@
 //! - Loopback capture of default render device (Game + Discord)
 //! - Microphone capture (respects live `mic_muted` flag from `Alt + Num 4`)
 //!
-//! Stores rolling `48 kHz` 16-bit stereo PCM chunks on the configured NVMe ring
-//! and exports trailing WAV files for FFmpeg multi-track muxing into saved clips.
+//! Stores rolling `48 kHz` 16-bit stereo audio as compact Opus chunks on the
+//! configured NVMe ring and exports WAV tracks for muxing into gameplay clips.
 
 use anyhow::{Context, Result};
 use std::collections::VecDeque;
@@ -11,6 +11,8 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::mem::{size_of, ManuallyDrop};
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -32,9 +34,12 @@ const TARGET_RATE: u32 = 48_000;
 const TARGET_CHANNELS: u16 = 2;
 const BYTES_PER_FRAME: usize = 4; // 16-bit stereo (2 channels * 2 bytes)
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub struct PcmRing {
     directory: PathBuf,
+    // Tuple size is logical uncompressed PCM bytes, so retention is time based
+    // even when a closed chunk is stored as compressed Opus.
     chunks: VecDeque<(PathBuf, usize)>,
     writer: Option<BufWriter<File>>,
     active_path: PathBuf,
@@ -44,6 +49,7 @@ pub struct PcmRing {
     max_bytes: usize,
     chunk_bytes: usize,
     sample_rate: u32,
+    compress_chunks: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -156,9 +162,64 @@ fn write_wav_header(writer: &mut impl Write, data_len: u32) -> Result<()> {
     Ok(())
 }
 
+fn compress_pcm_chunk(path: &Path) -> Result<PathBuf> {
+    let ffmpeg = synthclip_common::find_ffmpeg()
+        .ok_or_else(|| anyhow::anyhow!("ffmpeg.exe not found for Opus ring compression"))?;
+    let output = path.with_extension("opus");
+    let result = Command::new(ffmpeg)
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "-y", "-loglevel", "error", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i",
+        ])
+        .arg(path)
+        .args([
+            "-c:a", "libopus", "-b:a", "32k", "-vbr", "on", "-application", "voip",
+        ])
+        .arg(&output)
+        .status()?;
+    if !result.success() {
+        let _ = fs::remove_file(&output);
+        anyhow::bail!("FFmpeg failed to compress audio chunk {}", path.display());
+    }
+    fs::remove_file(path)?;
+    Ok(output)
+}
+
+fn decode_opus_chunk(path: &Path, expected_bytes: usize) -> Result<Vec<u8>> {
+    let ffmpeg = synthclip_common::find_ffmpeg()
+        .ok_or_else(|| anyhow::anyhow!("ffmpeg.exe not found for Opus ring decoding"))?;
+    let output = Command::new(ffmpeg)
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-f", "s16le", "-ar", "48000", "-ac", "2", "pipe:1",
+        ])
+        .output()?;
+    if !output.status.success() {
+        anyhow::bail!("FFmpeg failed to decode audio chunk {}", path.display());
+    }
+    let mut pcm = output.stdout;
+    pcm.truncate(expected_bytes);
+    if pcm.len() < expected_bytes {
+        pcm.resize(expected_bytes, 0);
+    }
+    Ok(pcm)
+}
+
 impl PcmRing {
-    pub fn new(seconds: u32, directory: PathBuf, preserve_existing: bool) -> Result<Self> {
+    pub fn new(
+        seconds: u32,
+        directory: PathBuf,
+        preserve_existing: bool,
+        compress_chunks: bool,
+    ) -> Result<Self> {
         fs::create_dir_all(&directory)?;
+        let mut compress_chunks = compress_chunks;
+        if compress_chunks && synthclip_common::find_ffmpeg().is_none() {
+            warn!("ffmpeg.exe is unavailable; audio ring will use uncompressed PCM");
+            compress_chunks = false;
+        }
         let active_path = directory.join("active.pcm");
         let mut chunks = VecDeque::new();
         let mut total_bytes = 0usize;
@@ -168,7 +229,8 @@ impl PcmRing {
                 .flatten()
                 .map(|entry| entry.path())
                 .filter(|path| {
-                    path != &active_path && path.extension().is_some_and(|ext| ext == "pcm")
+                    path != &active_path
+                        && path.extension().is_some_and(|ext| ext == "pcm" || ext == "opus")
                 })
                 .collect();
             next_chunk = old_chunks
@@ -185,18 +247,46 @@ impl PcmRing {
             }
             old_chunks.sort();
             for path in old_chunks {
-                let size = fs::metadata(&path)?.len() as usize;
-                if size == 0 {
+                let file_size = fs::metadata(&path)?.len() as usize;
+                if file_size == 0 {
                     let _ = fs::remove_file(path);
                     continue;
                 }
-                chunks.push_back((path, size));
-                total_bytes = total_bytes.saturating_add(size);
+                let mut logical_size = if path.extension().is_some_and(|ext| ext == "opus") {
+                    5 * TARGET_RATE as usize * BYTES_PER_FRAME
+                } else {
+                    file_size
+                };
+                let stored_path = if compress_chunks
+                    && file_size >= 5 * TARGET_RATE as usize * BYTES_PER_FRAME
+                    && path.extension().is_some_and(|ext| ext == "pcm")
+                {
+                    match compress_pcm_chunk(&path) {
+                        Ok(compressed) => compressed,
+                        Err(error) => {
+                            warn!("Opus ring compression unavailable; keeping PCM chunks: {error:#}");
+                            compress_chunks = false;
+                            path
+                        }
+                    }
+                } else {
+                    path
+                };
+                if stored_path.extension().is_some_and(|ext| ext == "opus")
+                    && logical_size == 0
+                {
+                    logical_size = 5 * TARGET_RATE as usize * BYTES_PER_FRAME;
+                }
+                chunks.push_back((stored_path, logical_size));
+                total_bytes = total_bytes.saturating_add(logical_size);
             }
         } else {
             for entry in fs::read_dir(&directory)? {
                 let path = entry?.path();
-                if path.extension().is_some_and(|ext| ext == "pcm") {
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext == "pcm" || ext == "opus")
+                {
                     fs::remove_file(path)?;
                 }
             }
@@ -213,6 +303,7 @@ impl PcmRing {
             max_bytes: 0,
             chunk_bytes: 5 * TARGET_RATE as usize * BYTES_PER_FRAME,
             sample_rate: TARGET_RATE,
+            compress_chunks,
         };
         ring.resize(seconds);
         Ok(ring)
@@ -274,8 +365,16 @@ impl PcmRing {
                 skip -= *chunk_len;
                 continue;
             }
-            let chunk = File::open(chunk_path)?;
-            std::io::copy(&mut chunk.take((*chunk_len - skip) as u64), &mut writer)?;
+            let local_start = skip;
+            let copy_len = *chunk_len - local_start;
+            if chunk_path.extension().is_some_and(|ext| ext == "opus") {
+                let pcm = decode_opus_chunk(chunk_path, *chunk_len)?;
+                writer.write_all(&pcm[local_start..local_start + copy_len])?;
+            } else {
+                let mut chunk = File::open(chunk_path)?;
+                chunk.seek(SeekFrom::Start(local_start as u64))?;
+                std::io::copy(&mut chunk.take(copy_len as u64), &mut writer)?;
+            }
             skip = 0;
         }
         writer.flush()?;
@@ -289,7 +388,20 @@ impl PcmRing {
         let closed_path = self.directory.join(format!("{:016}.pcm", self.next_chunk));
         self.next_chunk += 1;
         fs::rename(&self.active_path, &closed_path)?;
-        self.chunks.push_back((closed_path, self.active_bytes));
+        let logical_bytes = self.active_bytes;
+        let stored_path = if self.compress_chunks {
+            match compress_pcm_chunk(&closed_path) {
+                Ok(compressed) => compressed,
+                Err(error) => {
+                    warn!("Opus audio ring compression failed; keeping PCM chunks: {error:#}");
+                    self.compress_chunks = false;
+                    closed_path
+                }
+            }
+        } else {
+            closed_path
+        };
+        self.chunks.push_back((stored_path, logical_bytes));
         self.active_bytes = 0;
         self.active_path = self.directory.join("active.pcm");
         self.writer = Some(BufWriter::with_capacity(
@@ -315,6 +427,7 @@ pub struct AudioCaptureManager {
     pub discord_ring: Arc<Mutex<PcmRing>>,
     pub mic_ring: Arc<Mutex<PcmRing>>,
     running: Arc<AtomicBool>,
+    capture_active: Arc<AtomicBool>,
     session: Arc<Mutex<Option<SessionAudioCapture>>>,
     handles: Vec<JoinHandle<()>>,
 }
@@ -322,27 +435,29 @@ pub struct AudioCaptureManager {
 impl AudioCaptureManager {
     pub fn start(
         buffer_seconds: u32,
-        voice_buffer_seconds: u32,
         buffer_dir: PathBuf,
         mic_muted: Arc<AtomicBool>,
         game_pid: Arc<AtomicU32>,
         discord_pid: Arc<AtomicU32>,
     ) -> Result<Self> {
         let ring_s = buffer_seconds.clamp(1, 3600);
-        let voice_s = voice_buffer_seconds.clamp(ring_s, 3600);
+        let capture_active = Arc::new(AtomicBool::new(false));
         let game_ring = Arc::new(Mutex::new(PcmRing::new(
             ring_s,
             buffer_dir.join("game"),
             false,
+            true,
         )?));
         let discord_ring = Arc::new(Mutex::new(PcmRing::new(
-            voice_s,
+            ring_s,
             buffer_dir.join("discord"),
+            false,
             true,
         )?));
         let mic_ring = Arc::new(Mutex::new(PcmRing::new(
-            voice_s,
+            ring_s,
             buffer_dir.join("microphone"),
+            false,
             true,
         )?));
         let running = Arc::new(AtomicBool::new(true));
@@ -381,12 +496,15 @@ impl AudioCaptureManager {
             let r = running.clone();
             let ring = mic_ring.clone();
             let muted = mic_muted.clone();
+            let active = capture_active.clone();
             let session = session.clone();
             handles.push(
                 thread::Builder::new()
                     .name("synthclip-audio-mic".to_string())
                     .spawn(move || {
-                        if let Err(e) = capture_loop(eCapture, false, r, ring, muted, session, 2) {
+                        if let Err(e) =
+                            capture_loop(eCapture, false, r, ring, muted, active, session, 2)
+                        {
                             warn!("WASAPI microphone capture stopped: {e}");
                         }
                     })
@@ -398,6 +516,7 @@ impl AudioCaptureManager {
             discord_ring,
             mic_ring,
             running,
+            capture_active,
             session,
             handles,
         })
@@ -431,36 +550,16 @@ impl AudioCaptureManager {
         (has_game, has_discord, has_mic)
     }
 
-    pub fn resize_buffers(&self, seconds: u32, voice_seconds: u32) {
-        if let Ok(mut ring) = self.game_ring.lock() {
-            ring.resize(seconds.clamp(1, 3600));
-        }
-        for ring in [&self.discord_ring, &self.mic_ring] {
+    pub fn resize_buffers(&self, seconds: u32) {
+        for ring in [&self.game_ring, &self.discord_ring, &self.mic_ring] {
             if let Ok(mut ring) = ring.lock() {
-                ring.resize(voice_seconds.clamp(1, 3600));
+                ring.resize(seconds.clamp(1, 3600));
             }
         }
     }
 
-    pub fn dump_voice_tracks(
-        &self,
-        discord_wav: &Path,
-        mic_wav: &Path,
-        duration_s: f64,
-    ) -> (bool, bool) {
-        let has_discord = self
-            .discord_ring
-            .lock()
-            .ok()
-            .and_then(|mut ring| ring.dump_wav(discord_wav, duration_s).ok())
-            .unwrap_or(false);
-        let has_mic = self
-            .mic_ring
-            .lock()
-            .ok()
-            .and_then(|mut ring| ring.dump_wav(mic_wav, duration_s).ok())
-            .unwrap_or(false);
-        (has_discord, has_mic)
+    pub fn set_capture_active(&self, active: bool) {
+        self.capture_active.store(active, Ordering::Relaxed);
     }
 
     pub fn start_manual_session(&self, directory: PathBuf) -> Result<()> {
@@ -496,6 +595,39 @@ impl AudioCaptureManager {
 impl Drop for AudioCaptureManager {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    #[test]
+    fn compressed_ring_keeps_five_seconds_and_decodes_for_export() {
+        if synthclip_common::find_ffmpeg().is_none() {
+            eprintln!("Skipping Opus ring test because ffmpeg.exe is unavailable");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "synthclip-opus-ring-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let chunk_bytes = 5 * TARGET_RATE as usize * BYTES_PER_FRAME;
+        let mut ring = PcmRing::new(60, dir.clone(), false, true).unwrap();
+        ring.push_bytes(&vec![0; chunk_bytes]).unwrap();
+        ring.push_bytes(&[0; BYTES_PER_FRAME]).unwrap(); // rotates and compresses the full chunk
+
+        let (compressed_path, logical_bytes) = ring.chunks.front().unwrap();
+        assert_eq!(*logical_bytes, chunk_bytes);
+        assert_eq!(compressed_path.extension().and_then(|ext| ext.to_str()), Some("opus"));
+        assert!(fs::metadata(compressed_path).unwrap().len() < 100_000);
+
+        let out = dir.join("roundtrip.wav");
+        assert!(ring.dump_wav(&out, 5.0).unwrap());
+        assert_eq!(fs::metadata(out).unwrap().len(), (chunk_bytes + 44) as u64);
+        drop(ring);
+        fs::remove_dir_all(dir).unwrap();
     }
 }
 
@@ -762,6 +894,7 @@ fn capture_loop(
     running: Arc<AtomicBool>,
     ring: Arc<Mutex<PcmRing>>,
     muted: Arc<AtomicBool>,
+    capture_active: Arc<AtomicBool>,
     session: Arc<Mutex<Option<SessionAudioCapture>>>,
     track_index: usize,
 ) -> Result<()> {
@@ -851,12 +984,14 @@ fn capture_loop(
                                     &mut scratch,
                                 );
                             }
-                            if let Ok(mut guard) = ring.lock() {
-                                if let Err(error) = guard.push_bytes(&scratch) {
-                                    warn!("WASAPI audio ring write failed: {error}");
+                            if capture_active.load(Ordering::Relaxed) {
+                                if let Ok(mut guard) = ring.lock() {
+                                    if let Err(error) = guard.push_bytes(&scratch) {
+                                        warn!("WASAPI audio ring write failed: {error}");
+                                    }
                                 }
+                                append_session_audio(&session, track_index, &scratch);
                             }
-                            append_session_audio(&session, track_index, &scratch);
                         }
                         let _ = capture_client.ReleaseBuffer(num_frames);
                     }

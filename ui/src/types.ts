@@ -31,7 +31,6 @@ export interface SynthClipConfig {
   telemetry_enabled: boolean;
   auto_low_light_filter: boolean;
   crash_grace_seconds: number;
-  discord_buffer_minutes: number;
   fireshare_url: string;
   fireshare_username: string;
   steamgriddb_api_key: string;
