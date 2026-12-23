@@ -1,5 +1,7 @@
 # SynthClip Progress
 
+See [FEATURE_AUDIT.md](FEATURE_AUDIT.md) for the current code-backed feature-completeness review and remaining product work.
+
 ## Phase 1: Oracle Fireshare Deployment — Complete & Verified
 
 ### What Was Built & Verified
