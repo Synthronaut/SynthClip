@@ -40,12 +40,24 @@ pub fn spawn_hotkey_thread(tx: Sender<HotkeyEvent>) -> thread::JoinHandle<()> {
         .spawn(move || unsafe {
             let mods = MOD_ALT | MOD_NOREPEAT;
             let bindings = [
-                (HK_SAVE_REPLAY, VK_NUMPAD1.0 as u32, "Alt+Num1 (Save Replay)"),
+                (
+                    HK_SAVE_REPLAY,
+                    VK_NUMPAD1.0 as u32,
+                    "Alt+Num1 (Save Replay)",
+                ),
                 (HK_BOOKMARK, VK_NUMPAD2.0 as u32, "Alt+Num2 (Bookmark)"),
-                (HK_TOGGLE_MANUAL, VK_NUMPAD3.0 as u32, "Alt+Num3 (Manual Rec)"),
+                (
+                    HK_TOGGLE_MANUAL,
+                    VK_NUMPAD3.0 as u32,
+                    "Alt+Num3 (Manual Rec)",
+                ),
                 (HK_TOGGLE_MIC, VK_NUMPAD4.0 as u32, "Alt+Num4 (Mute Mic)"),
                 (HK_TAG_ISSUE, VK_NUMPAD6.0 as u32, "Alt+Num6 (Tag Stutter)"),
-                (HK_KILL_SWITCH, VK_NUMPAD0.0 as u32, "Alt+Num0 (Kill Switch)"),
+                (
+                    HK_KILL_SWITCH,
+                    VK_NUMPAD0.0 as u32,
+                    "Alt+Num0 (Kill Switch)",
+                ),
             ];
             for (id, vk, label) in bindings {
                 if let Err(e) = RegisterHotKey(None, id, mods, vk) {

@@ -4,7 +4,7 @@
 - **Primary Target Rig:** Windows 11, Intel i9-11900F, NVIDIA RTX 3080 (10GB VRAM), 32GB DDR4, Dual NVMe SSDs.
 - **Top Priority:** Absolute minimum FPS loss (<1–2%) and minimal VRAM footprint (critical for 10GB VRAM ceiling in *Star Citizen* / *Escape from Tarkov*).
 - **Strict Separation:** The background capture daemon runs headless (~15–30 MB RAM, zero UI). The dark-mode desktop UI only runs when explicitly opened and terminates completely when closed.
-- **No In-App AI / No API Keys:** AI workflows happen externally via local agents (Antigravity / Codex) calling a bundled local CLI / MCP server.
+- **AI-Friendly, Local First:** Local agents use the `synthclip` CLI with JSON output and direct edit/publish commands. No separate MCP service is required.
 
 ---
 
@@ -16,7 +16,7 @@
         | (IPC / Config)                       v
 [2. synthclip-ui (Tauri v2)]  --->  Reads library, game cards, telemetry graphs (Closed during gaming)
                                                |
-[3. synthclip-cli / MCP]      --->  FFmpeg trim/mix/burn-HUD + Upload (Called by UI or AI agents)
+[3. synthclip-cli]            --->  FFmpeg trim/mix + Upload (Called by UI or AI agents)
                                                |
                                                v
 [4. Oracle Ampere Server]     --->  Docker: shaneisrael/fireshare:latest-lite (ARM64) -> Discord Embeds
@@ -41,9 +41,9 @@
   - On full PC reboot: scan temp buffer directory on startup; if orphaned chunks exist, flag for user recovery (*Save* or *Discard*).
 - **Alt-Tab Privacy Shield:**
   - Toggleable per-profile or global setting: pauses video capture (or holds last game frame) when the game window loses focus, with a manual override when desktop recording is desired.
-- **Optional Synchronized Hardware Telemetry Sidecar (`.jsonl`):**
+- **Optional Synchronized Hardware and Game Telemetry Sidecar (`.jsonl`):**
   - **No live in-game HUD or DirectX hooks.**
-  - When toggled on, polls once per second (1 Hz): GPU/VRAM/Temps via **NVML**, CPU/RAM via Windows counters, and frame times via **ETW**.
+  - When toggled on, polls once per second (1 Hz): GPU/VRAM/Temps via **NVML**, CPU/RAM via Windows counters, game frame intervals via the **PresentMon ETW collector**, and encoder latency.
   - Flushes line-by-line to `<clip_id>.telemetry.jsonl` alongside video chunks.
 - **Global Hotkeys (`Alt + Numpad`) & Subtle Audio Chimes:**
   - `Alt + Num 1`: Save Replay (stitch the configurable 1–60 minute rolling replay buffer stored on NVMe #2).
@@ -56,7 +56,7 @@
 ### Module 2: `synthclip-ui` (Tauri v2 + TypeScript/React — On-Demand Dark UI)
 - **Lifecycle:** Launches only when opened by user; exits process completely on window close.
 - **Theme:** Minimalist dark-mode UI, thin geometric sans-serif typography.
-- **Game Cards:** Scans installed game directories, caches vertical cover art (SteamGridDB API), and displays cards with a single **Record / Ignore** toggle plus optional per-game resolution/FPS overrides.
+- **Game Cards:** Scans installed game directories, uses available local or public cover art, and displays cards with a single **Record / Ignore** toggle.
 - **Simple Configuration:** Resolution & FPS sliders displaying plain-English performance trade-offs (e.g., *1080p 60fps: ~1–2% GPU, ~180MB VRAM*).
 - **Capture Controls:** Replay Buffer length is set in minutes (1–60). Video and independent Game / Discord / microphone audio replay chunks are stored on NVMe #2. Settings estimates rolling and full-session disk use from the chosen bitrate and buffer length. The Capture dashboard has a one-click full-session record/save control; it starts the recorder if needed and shows the `Alt + Num 3` shortcut.
 - **Game Collections & Post-Processing:**
@@ -71,14 +71,15 @@
     - Abnormal game process exit (last 10s flagged as crash)
   - Toggleable telemetry overlay in the playback viewer + option to burn HUD onto exported `.mp4`.
 
-### Module 3: `synthclip-cli` & Local MCP Bridge (AI-Native Interface)
+### Module 3: `synthclip-cli` (AI-Native Interface)
 - Every saved clip lives in a structured folder with `<id>.mkv`, `<id>.meta.json` (game name, track map, bookmarks, hardware tags), and optional `<id>.telemetry.jsonl`.
-- Exposes clean CLI commands (and optional MCP tools) so Antigravity/Codex can execute natural-language edits without burning tokens:
+- Exposes clean CLI commands so local AI agents can inspect, edit, and publish clips:
   - `synthclip list --recent`
   - `synthclip inspect <id>` (returns tracks, bookmarks, telemetry spikes, and audio-volume peak timestamps for laughter/shouting detection)
   - `synthclip frames <id> --interval 5s` (generates low-res contact sheet for visual event lookup)
   - `synthclip edit <id> --trim 04:10-05:00 --mute discord --unmute discord:04:50-05:00 --music track.mp3 --burn-hud false`
   - `synthclip publish <file>` (uploads to Oracle Fireshare, copies Discord-ready embed URL to clipboard)
+- `synthclip inspect <id> --json` reports telemetry and up to five spaced loud moments per audio track. `synthclip edit` accepts `--mute-track`, `--track-volume`, and `--censor` options so agents can edit named tracks and timed ranges.
 
 ### Module 4: Oracle Ampere (ARM64) Hosting — Fireshare
 - **Host:** Existing Oracle Cloud Ampere (`aarch64`) server at `158.101.88.35` (shared with BTD, AXEN, Embers, RoomSplitter, RuneClash, SynthScan — **strict isolation required**; never modify other apps' files, Docker containers, ports, or Nginx configs).
@@ -139,7 +140,7 @@ SynthClip/
 - Add `AGENTS.md` / `README.md` with exact CLI examples so Antigravity/Codex can drive it effortlessly.
 
 ### Phase 6: Minimal Dark-Mode UI (`synthclip-ui`)
-- Build Tauri v2 frontend: SteamGridDB game cards, simple resolution/FPS sliders, clip library with multi-track playback, and toggleable telemetry graph.
+- Build Tauri v2 frontend: game cards, clip library with multi-track playback, and toggleable telemetry graph.
 - Verify UI process exits cleanly on close while `synthclip-daemon` remains in the system tray.
 
 ---

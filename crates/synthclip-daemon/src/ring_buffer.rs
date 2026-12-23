@@ -41,7 +41,7 @@ pub struct RingBuffer {
 
     pub orphaned_count: usize,
     pending_bookmarks: Vec<(f64, String)>,
-    pending_hardware_tags: Vec<(f64, String)>,
+    pending_tags: Vec<(f64, String, String)>,
     telemetry_ring: VecDeque<(f64, TelemetrySample)>,
     session_elapsed_s: f64,
 }
@@ -137,7 +137,7 @@ impl RingBuffer {
             frames_per_segment,
             orphaned_count,
             pending_bookmarks: Vec::new(),
-            pending_hardware_tags: Vec::new(),
+            pending_tags: Vec::new(),
             telemetry_ring: VecDeque::new(),
             session_elapsed_s: 0.0,
         })
@@ -182,15 +182,30 @@ impl RingBuffer {
     }
 
     pub fn tag_hardware_issue(&mut self, note: &str) {
-        self.pending_hardware_tags
-            .push((self.session_elapsed_s, note.to_string()));
+        self.pending_tags.push((
+            self.session_elapsed_s,
+            "hardware_issue".to_string(),
+            note.to_string(),
+        ));
+        self.prune_markers();
+    }
+
+    pub fn tag_game_crash(&mut self, exit_code: u32) {
+        let marker_time = (self.session_elapsed_s - 10.0).max(0.0);
+        self.pending_tags.push((
+            marker_time,
+            "crash".to_string(),
+            format!(
+                "Game process exited with code {exit_code}; final 10 seconds flagged for review"
+            ),
+        ));
         self.prune_markers();
     }
 
     fn prune_markers(&mut self) {
         let min_s = (self.session_elapsed_s - self.max_window_seconds as f64).max(0.0);
         self.pending_bookmarks.retain(|(t, _)| *t >= min_s);
-        self.pending_hardware_tags.retain(|(t, _)| *t >= min_s);
+        self.pending_tags.retain(|(t, _, _)| *t >= min_s);
     }
 
     pub fn pending_bookmark_count(&self) -> usize {
@@ -198,7 +213,10 @@ impl RingBuffer {
     }
 
     pub fn pending_tag_count(&self) -> usize {
-        self.pending_hardware_tags.len()
+        self.pending_tags
+            .iter()
+            .filter(|(_, kind, _)| kind == "hardware_issue")
+            .count()
     }
 
     fn rotate_segment(&mut self) -> Result<()> {
@@ -266,7 +284,7 @@ impl RingBuffer {
             let _ = fs::remove_file(self.active_dir.join(segment.file_name));
         }
         self.pending_bookmarks.clear();
-        self.pending_hardware_tags.clear();
+        self.pending_tags.clear();
         self.telemetry_ring.clear();
     }
 
@@ -352,23 +370,40 @@ impl RingBuffer {
         out_writer.flush()?;
         drop(out_writer);
 
-        // Dump independent Game, Discord, and microphone WAV tracks if audio capture is active.
-        let game_wav = clip_dir.join("_game.wav");
-        let discord_wav = clip_dir.join("_discord.wav");
-        let mic_wav = clip_dir.join("_mic.wav");
-        let (has_game, has_discord, has_mic) = if let Some(paths) = session_audio {
-            let copy_track =
-                |src: &Path, dst: &Path| -> bool { src.exists() && fs::copy(src, dst).is_ok() };
-            (
-                copy_track(&paths.game, &game_wav),
-                copy_track(&paths.discord, &discord_wav),
-                copy_track(&paths.microphone, &mic_wav),
-            )
-        } else if let Some(a) = audio {
-            a.dump_tracks(&game_wav, &discord_wav, &mic_wav, total_duration)
-        } else {
-            (false, false, false)
-        };
+        // Replay audio is decoded to WAV; manual-session audio is already compact Opus.
+        let (game_audio, discord_audio, mic_audio, has_game, has_discord, has_mic) =
+            if let Some(paths) = session_audio {
+                let game_audio = clip_dir.join("_game.opus");
+                let discord_audio = clip_dir.join("_discord.opus");
+                let mic_audio = clip_dir.join("_mic.opus");
+                let copy_track =
+                    |src: &Path, dst: &Path| -> bool { src.exists() && fs::copy(src, dst).is_ok() };
+                (
+                    game_audio.clone(),
+                    discord_audio.clone(),
+                    mic_audio.clone(),
+                    copy_track(&paths.game, &game_audio),
+                    copy_track(&paths.discord, &discord_audio),
+                    copy_track(&paths.microphone, &mic_audio),
+                )
+            } else {
+                let game_audio = clip_dir.join("_game.wav");
+                let discord_audio = clip_dir.join("_discord.wav");
+                let mic_audio = clip_dir.join("_mic.wav");
+                let (has_game, has_discord, has_mic) = if let Some(a) = audio {
+                    a.dump_tracks(&game_audio, &discord_audio, &mic_audio, total_duration)
+                } else {
+                    (false, false, false)
+                };
+                (
+                    game_audio,
+                    discord_audio,
+                    mic_audio,
+                    has_game,
+                    has_discord,
+                    has_mic,
+                )
+            };
 
         let mut tracks = Vec::new();
         // Zero-reencode video remux + AAC encode for independent audio tracks -> playable `.mp4`.
@@ -384,7 +419,7 @@ impl RingBuffer {
 
             let mut next_input = 1usize;
             let game_idx = if has_game {
-                cmd.arg("-i").arg(&game_wav);
+                cmd.arg("-i").arg(&game_audio);
                 let i = next_input;
                 next_input += 1;
                 Some(i)
@@ -392,7 +427,7 @@ impl RingBuffer {
                 None
             };
             let discord_idx = if has_discord {
-                cmd.arg("-i").arg(&discord_wav);
+                cmd.arg("-i").arg(&discord_audio);
                 let i = next_input;
                 next_input += 1;
                 Some(i)
@@ -400,7 +435,7 @@ impl RingBuffer {
                 None
             };
             let mic_idx = if has_mic {
-                cmd.arg("-i").arg(&mic_wav);
+                cmd.arg("-i").arg(&mic_audio);
                 let i = next_input;
                 Some(i)
             } else {
@@ -408,26 +443,29 @@ impl RingBuffer {
             };
 
             cmd.args(["-map", "0:v:0"]);
+            let mut audio_output_index = 0usize;
             if let Some(i) = game_idx {
                 cmd.args(["-map", &format!("{i}:a:0")]);
                 tracks.push(TrackMeta {
-                    index: 0,
+                    index: audio_output_index as u32,
                     label: "Game".to_string(),
                     source_process: Some("Windows application loopback".to_string()),
                 });
+                audio_output_index += 1;
             }
             if let Some(i) = discord_idx {
                 cmd.args(["-map", &format!("{i}:a:0")]);
                 tracks.push(TrackMeta {
-                    index: tracks.len() as u32,
+                    index: audio_output_index as u32,
                     label: "Discord".to_string(),
                     source_process: Some("Discord.exe application loopback".to_string()),
                 });
+                audio_output_index += 1;
             }
             if let Some(i) = mic_idx {
                 cmd.args(["-map", &format!("{i}:a:0")]);
                 tracks.push(TrackMeta {
-                    index: tracks.len() as u32,
+                    index: audio_output_index as u32,
                     label: "Microphone".to_string(),
                     source_process: None,
                 });
@@ -435,15 +473,17 @@ impl RingBuffer {
 
             cmd.args(["-c:v", "copy"]);
             if game_idx.is_some() || discord_idx.is_some() || mic_idx.is_some() {
-                cmd.args(["-c:a", "aac", "-b:a", "192k", "-t"])
-                    .arg(format!("{total_duration:.3}"));
+                cmd.args([
+                    "-c:a", "aac", "-b:a:0", "128k", "-b:a:1", "64k", "-b:a:2", "64k", "-t",
+                ])
+                .arg(format!("{total_duration:.3}"));
             }
             cmd.args(["-movflags", "+faststart"]).arg(&mp4_path);
 
             let status = cmd.status();
-            let _ = fs::remove_file(&game_wav);
-            let _ = fs::remove_file(&discord_wav);
-            let _ = fs::remove_file(&mic_wav);
+            let _ = fs::remove_file(&game_audio);
+            let _ = fs::remove_file(&discord_audio);
+            let _ = fs::remove_file(&mic_audio);
 
             if matches!(status, Ok(s) if s.success()) && mp4_path.exists() {
                 total_bytes = fs::metadata(&mp4_path)
@@ -457,9 +497,9 @@ impl RingBuffer {
                 (raw_file, true)
             }
         } else {
-            let _ = fs::remove_file(&game_wav);
-            let _ = fs::remove_file(&discord_wav);
-            let _ = fs::remove_file(&mic_wav);
+            let _ = fs::remove_file(&game_audio);
+            let _ = fs::remove_file(&discord_audio);
+            let _ = fs::remove_file(&mic_audio);
             (raw_file, true)
         };
 
@@ -477,12 +517,12 @@ impl RingBuffer {
             .collect();
 
         let hardware_tags: Vec<ClipMarker> = self
-            .pending_hardware_tags
+            .pending_tags
             .drain(..)
-            .filter(|(t, _)| *t >= clip_start_s)
-            .map(|(t, note)| ClipMarker {
+            .filter(|(t, _, _)| *t >= clip_start_s)
+            .map(|(t, kind, note)| ClipMarker {
                 offset_seconds: ((t - clip_start_s) * 10.0).round() / 10.0,
-                kind: "hardware_issue".to_string(),
+                kind,
                 note,
             })
             .collect();

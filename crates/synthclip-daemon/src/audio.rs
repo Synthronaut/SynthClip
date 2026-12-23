@@ -3,7 +3,8 @@
 //! - Microphone capture (respects live `mic_muted` flag from `Alt + Num 4`)
 //!
 //! Stores rolling `48 kHz` 16-bit stereo audio as compact Opus chunks on the
-//! configured NVMe ring and exports WAV tracks for muxing into gameplay clips.
+//! configured NVMe ring. Replay exports decode chunks for muxing; manual-session
+//! lanes stream directly to Opus files until final MP4 export.
 
 use anyhow::{Context, Result};
 use std::collections::VecDeque;
@@ -12,7 +13,7 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::mem::{size_of, ManuallyDrop};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -60,49 +61,90 @@ pub struct SessionAudioPaths {
     pub directory: PathBuf,
 }
 
-struct SessionWav {
+struct SessionOpus {
     path: PathBuf,
-    writer: BufWriter<File>,
-    data_len: u64,
+    child: Child,
+    input: Option<ChildStdin>,
 }
 
-impl SessionWav {
+impl SessionOpus {
     fn create(path: PathBuf) -> Result<Self> {
-        let mut writer = BufWriter::new(File::create(&path)?);
-        write_wav_header(&mut writer, 0)?;
+        let ffmpeg = synthclip_common::find_ffmpeg()
+            .ok_or_else(|| anyhow::anyhow!("ffmpeg.exe not found for manual-session audio"))?;
+        let mut child = Command::new(ffmpeg)
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "s16le",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-i",
+                "pipe:0",
+                "-c:a",
+                "libopus",
+                "-b:a",
+                "32k",
+                "-vbr",
+                "on",
+                "-application",
+                "voip",
+                "-f",
+                "ogg",
+            ])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let input = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("FFmpeg did not open its audio input"))?;
         Ok(Self {
             path,
-            writer,
-            data_len: 0,
+            child,
+            input: Some(input),
         })
     }
 
     fn append(&mut self, bytes: &[u8]) -> Result<()> {
         if !bytes.is_empty() {
-            self.writer.write_all(bytes)?;
-            self.data_len = self.data_len.saturating_add(bytes.len() as u64);
+            self.input
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("Manual-session audio encoder is closed"))?
+                .write_all(bytes)?;
         }
         Ok(())
     }
 
     fn finish(mut self) -> Result<PathBuf> {
-        if self.data_len > u32::MAX as u64 - 36 {
-            anyhow::bail!("Manual session audio exceeded the WAV size limit");
+        self.input.take();
+        let status = self.child.wait()?;
+        if !status.success() {
+            anyhow::bail!("FFmpeg failed to finalize manual-session Opus audio");
         }
-        self.writer.flush()?;
-        let file = self.writer.get_mut();
-        file.seek(SeekFrom::Start(4))?;
-        file.write_all(&(36u32 + self.data_len as u32).to_le_bytes())?;
-        file.seek(SeekFrom::Start(40))?;
-        file.write_all(&(self.data_len as u32).to_le_bytes())?;
-        file.sync_all()?;
-        Ok(self.path)
+        Ok(self.path.clone())
+    }
+}
+
+impl Drop for SessionOpus {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            self.input.take();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 
 struct SessionAudioCapture {
     paths: SessionAudioPaths,
-    writers: [SessionWav; 3],
+    writers: [SessionOpus; 3],
 }
 
 struct AudioTrackSink {
@@ -115,15 +157,15 @@ impl SessionAudioCapture {
     fn create(directory: PathBuf) -> Result<Self> {
         fs::create_dir_all(&directory)?;
         let paths = SessionAudioPaths {
-            game: directory.join("game.wav"),
-            discord: directory.join("discord.wav"),
-            microphone: directory.join("microphone.wav"),
+            game: directory.join("game.opus"),
+            discord: directory.join("discord.opus"),
+            microphone: directory.join("microphone.opus"),
             directory,
         };
         let writers = [
-            SessionWav::create(paths.game.clone())?,
-            SessionWav::create(paths.discord.clone())?,
-            SessionWav::create(paths.microphone.clone())?,
+            SessionOpus::create(paths.game.clone())?,
+            SessionOpus::create(paths.discord.clone())?,
+            SessionOpus::create(paths.microphone.clone())?,
         ];
         Ok(Self { paths, writers })
     }
@@ -659,6 +701,30 @@ mod tests {
         assert!(ring.dump_wav(&out, 5.0).unwrap());
         assert_eq!(fs::metadata(out).unwrap().len(), (chunk_bytes + 44) as u64);
         drop(ring);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn manual_session_audio_streams_directly_to_opus() {
+        if synthclip_common::find_ffmpeg().is_none() {
+            eprintln!("Skipping session Opus test because ffmpeg.exe is unavailable");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "synthclip-opus-session-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let pcm = vec![0; 5 * TARGET_RATE as usize * BYTES_PER_FRAME];
+        let mut session = SessionAudioCapture::create(dir.clone()).unwrap();
+        for writer in &mut session.writers {
+            writer.append(&pcm).unwrap();
+        }
+        let paths = session.finish().unwrap();
+        for path in [&paths.game, &paths.discord, &paths.microphone] {
+            assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("opus"));
+            assert!(fs::metadata(path).unwrap().len() < 100_000);
+            assert_eq!(decode_opus_chunk(path, pcm.len()).unwrap().len(), pcm.len());
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 }

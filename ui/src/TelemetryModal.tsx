@@ -52,7 +52,7 @@ function fmtRealTime(startMs: number, offsetSec: number): string {
 }
 
 interface ChartConfig {
-  key: "vram" | "temp" | "ft";
+  key: "vram" | "temp" | "encode" | "frame";
   title: string;
   unit: string;
   color: string;
@@ -96,14 +96,24 @@ export default function TelemetryModal({
         getValue: (s) => s.gpu_temp_c,
       },
       {
-        key: "ft",
-        title: "Frame / Encode Time",
+        key: "encode",
+        title: "Encoder Latency",
         unit: "ms",
         color: "#7c72ff",
-        threshold: { value: 50, label: "50 ms encoder stall", color: "#f5b942" },
         yMinFixed: 0,
         getValue: (s) => s.encode_latency_ms,
       },
+      ...(samples.some((sample) => sample.game_frame_time_ms != null)
+        ? [{
+            key: "frame" as const,
+            title: "Game Frame Time",
+            unit: "ms",
+            color: "#f5b942",
+            threshold: { value: 50, label: "50 ms frame spike", color: "#ff5c76" },
+            yMinFixed: 0,
+            getValue: (sample: TelemetrySample) => sample.game_frame_time_ms ?? 0,
+          }]
+        : []),
     ],
     [samples]
   );
@@ -199,6 +209,11 @@ export default function TelemetryModal({
               <span style={{ color: "#a59eff" }}>
                 Encode {activeSample.encode_latency_ms.toFixed(1)} ms
               </span>
+              {activeSample.game_frame_time_ms != null && (
+                <span style={{ color: "#f5b942" }}>
+                  Frame {activeSample.game_frame_time_ms.toFixed(1)} ms
+                </span>
+              )}
               <span>GPU {activeSample.gpu_util_pct.toFixed(0)}%</span>
               <span>CPU {activeSample.cpu_pct.toFixed(0)}%</span>
             </>

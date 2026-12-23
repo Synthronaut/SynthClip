@@ -233,12 +233,13 @@ export default function ClipEditor({
 
   const telemetryPoints = useMemo(() => {
     if (telemetrySamples.length < 2) return "";
-    const values = telemetrySamples.map((s) => s.encode_latency_ms);
+    const values = telemetrySamples.map((s) => s.game_frame_time_ms ?? s.encode_latency_ms);
     const min = Math.min(...values);
     const max = Math.max(...values, min + 1);
     return telemetrySamples.map((sample, index) => {
       const x = (Math.max(0, Math.min(duration, sample.offset_seconds)) / duration) * 100;
-      const y = 92 - ((sample.encode_latency_ms - min) / (max - min)) * 78;
+      const value = sample.game_frame_time_ms ?? sample.encode_latency_ms;
+      const y = 92 - ((value - min) / (max - min)) * 78;
       return `${x.toFixed(2)},${y.toFixed(2)}`;
     }).join(" ");
   }, [duration, telemetrySamples]);
@@ -894,16 +895,16 @@ export default function ClipEditor({
 
               <div className={`timeline-lane lane-analytics ${laneIsVisible("analytics") ? "" : "lane-hidden"}`}>
                 <button className="lane-label" onClick={(e) => { e.stopPropagation(); toggleLane("analytics"); }}>
-                  {laneIsVisible("analytics") ? <Eye size={12} /> : <EyeOff size={12} />} GPU / ANALYTICS
+                  {laneIsVisible("analytics") ? <Eye size={12} /> : <EyeOff size={12} />} PERFORMANCE
                 </button>
                 <div className="lane-track analytics-track">
                   {telemetryPoints && (
-                    <svg className="analytics-line" viewBox="0 0 100 100" preserveAspectRatio="none" aria-label="Frame time telemetry">
+                    <svg className="analytics-line" viewBox="0 0 100 100" preserveAspectRatio="none" aria-label="Game frame time or encoder latency telemetry">
                       <polyline points={telemetryPoints} fill="none" stroke="var(--amber)" strokeWidth="1.8" vectorEffect="non-scaling-stroke" />
                     </svg>
                   )}
-                  {clip.auto_tags.map((t, i) => (
-                    <div key={`t-${i}`} className="timeline-marker marker-spike" style={{ left: `${(t.offset_seconds / duration) * 100}%` }} title={`Alert @ ${fmtTime(t.offset_seconds)}: ${t.note}`} onClick={(e) => { e.stopPropagation(); seekTo(t.offset_seconds); }} />
+                  {[...clip.meta.hardware_tags, ...clip.auto_tags].map((t, i) => (
+                    <div key={`t-${i}`} className={`timeline-marker ${t.kind === "crash" ? "marker-crash" : "marker-spike"}`} style={{ left: `${(t.offset_seconds / duration) * 100}%` }} title={`${t.kind === "crash" ? "Possible game crash" : "Alert"} @ ${fmtTime(t.offset_seconds)}: ${t.note}`} onClick={(e) => { e.stopPropagation(); seekTo(t.offset_seconds); }} />
                   ))}
                   <div className="analytics-baseline" />
                   <div className="timeline-playhead" style={{ left: `${headPct}%` }} />

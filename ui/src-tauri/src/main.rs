@@ -128,6 +128,13 @@ fn analyze_telemetry(clip_dir: &Path, meta: &ClipMeta) -> (Vec<ClipMarker>, f64,
             peak_vram = peak_vram.max(s.vram_used_mb);
             peak_temp = peak_temp.max(s.gpu_temp_c);
             peak_encode_latency = peak_encode_latency.max(s.encode_latency_ms);
+            if let Some(frame_time) = s.game_frame_time_ms.filter(|value| *value > 50.0) {
+                tags.push(ClipMarker {
+                    offset_seconds: s.offset_seconds,
+                    kind: "frame_time_spike".to_string(),
+                    note: format!("Game frame time exceeded 50 ms ({frame_time:.1} ms)"),
+                });
+            }
             if s.vram_used_mb >= 9500.0 && tags.len() < 12 {
                 tags.push(ClipMarker {
                     offset_seconds: s.offset_seconds,
@@ -774,6 +781,66 @@ fn build_atempo_chain(speed: f64) -> String {
     filters.join(",")
 }
 
+fn srt_timestamp(seconds: f64) -> String {
+    let millis = (seconds.max(0.0) * 1000.0).round() as u64;
+    let hours = millis / 3_600_000;
+    let minutes = (millis / 60_000) % 60;
+    let seconds = (millis / 1000) % 60;
+    let fraction = millis % 1000;
+    format!("{hours:02}:{minutes:02}:{seconds:02},{fraction:03}")
+}
+
+fn telemetry_subtitle_text(clip_dir: &Path, opts: &EditClipOptions, speed: f64) -> Option<PathBuf> {
+    let video_stem = Path::new(&opts.video_file)
+        .file_stem()
+        .and_then(|stem| stem.to_str())?;
+    let metadata_path = clip_dir.join(format!("{video_stem}.meta.json"));
+    let metadata: ClipMeta = serde_json::from_slice(&fs::read(metadata_path).ok()?).ok()?;
+    let telemetry_name = metadata.telemetry_file?;
+    let telemetry_path = validate_clip_file(clip_dir, &telemetry_name).ok()?;
+    let text = fs::read_to_string(telemetry_path).ok()?;
+    let samples: Vec<TelemetrySample> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    if samples.is_empty() {
+        return None;
+    }
+
+    let out_path = clip_dir.join(format!(".synthclip_telemetry_{}.srt", std::process::id()));
+    let mut subtitles = String::new();
+    let mut cue = 1;
+    for (index, sample) in samples.iter().enumerate() {
+        let sample_start = sample.offset_seconds;
+        let sample_end = samples
+            .get(index + 1)
+            .map(|next| next.offset_seconds)
+            .unwrap_or(sample_start + 1.0);
+        let start = sample_start.max(opts.trim_start);
+        let end = sample_end.min(opts.trim_end);
+        if end <= start {
+            continue;
+        }
+        let displayed_start = (start - opts.trim_start) / speed;
+        let displayed_end = (end - opts.trim_start) / speed;
+        subtitles.push_str(&format!(
+            "{cue}\n{} --> {}\nVRAM {:.1}/{:.1} GB  |  GPU {:.0}%  |  {:.0} C  |  CPU {:.0}%\n\n",
+            srt_timestamp(displayed_start),
+            srt_timestamp(displayed_end),
+            sample.vram_used_mb / 1024.0,
+            sample.vram_total_mb / 1024.0,
+            sample.gpu_util_pct,
+            sample.gpu_temp_c,
+            sample.cpu_pct
+        ));
+        cue += 1;
+    }
+    if cue == 1 || fs::write(&out_path, subtitles).is_err() {
+        return None;
+    }
+    Some(out_path)
+}
+
 fn escape_drawtext(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace(':', "\\:")
@@ -836,6 +903,11 @@ fn edit_clip_advanced(opts: EditClipOptions) -> Result<String, String> {
         || opts.aspect_ratio != "original"
         || has_text
         || opts.burn_telemetry;
+    let telemetry_subtitle = if opts.burn_telemetry {
+        telemetry_subtitle_text(&clip_dir, &opts, speed)
+    } else {
+        None
+    };
 
     let mut cmd = Command::new(ffmpeg);
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -1013,16 +1085,18 @@ fn edit_clip_advanced(opts: EditClipOptions) -> Result<String, String> {
             ));
         }
 
-        // Optional simple watermark/HUD badge when burn_telemetry is enabled
-        if opts.burn_telemetry {
-            let font_path = if Path::new(r"C:\Windows\Fonts\segoeuib.ttf").exists() {
-                "C\\:/Windows/Fonts/segoeuib.ttf"
-            } else {
-                "C\\:/Windows/Fonts/arial.ttf"
-            };
+        if let Some(path) = &telemetry_subtitle {
+            let escaped = path
+                .to_string_lossy()
+                .replace('\\', "/")
+                .replace(':', "\\:")
+                .replace('\'', "\\'")
+                .replace(',', "\\,");
             vf.push(format!(
-                "drawtext=fontfile='{font_path}':text='SynthClip  %{{pts\\:hms}}':fontsize=20:fontcolor=0x2ee6d6@0.9:box=1:boxcolor=black@0.45:boxborderw=8:x=24:y=24"
+                "subtitles=filename='{escaped}':force_style='FontName=Arial,FontSize=16,PrimaryColour=&H00D6E62E,BackColour=&H99000000,BorderStyle=3,Outline=1,Shadow=0,Alignment=2,MarginV=24'"
             ));
+        } else if opts.burn_telemetry {
+            return Err("This clip has no readable telemetry sidecar to burn in".to_string());
         }
 
         // Ensure even dimensions for H.264 yuv420p
@@ -1173,6 +1247,9 @@ fn edit_clip_advanced(opts: EditClipOptions) -> Result<String, String> {
     let output = cmd
         .output()
         .map_err(|e| format!("FFmpeg failed to run: {e}"))?;
+    if let Some(path) = &telemetry_subtitle {
+        let _ = fs::remove_file(path);
+    }
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
@@ -1373,9 +1450,6 @@ fn scan_games() -> Vec<GameProfile> {
                     exe_name: String::new(),
                     install_dir: full_dir.to_string_lossy().to_string(),
                     record_enabled: true,
-                    override_width: None,
-                    override_height: None,
-                    override_fps: None,
                     cover_url,
                 },
             );
@@ -1431,9 +1505,6 @@ fn scan_games() -> Vec<GameProfile> {
                     exe_name: exe.to_string(),
                     install_dir: dir.to_string(),
                     record_enabled: true,
-                    override_width: None,
-                    override_height: None,
-                    override_fps: None,
                     cover_url: art.map(|s| s.to_string()),
                 },
             );
@@ -1466,9 +1537,6 @@ fn add_custom_game(
             exe_name: exe_name.trim().to_string(),
             install_dir: install_dir.trim().to_string(),
             record_enabled: true,
-            override_width: None,
-            override_height: None,
-            override_fps: None,
             cover_url: None,
         },
     );

@@ -29,11 +29,15 @@ use synthclip_common::{
 };
 use telemetry::TelemetryCollector;
 use tracing::{error, info, warn};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetExitCodeProcess, OpenProcess, WaitForSingleObject, PROCESS_ACCESS_RIGHTS,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
 };
@@ -193,6 +197,40 @@ fn configured_game(config: &SynthClipConfig) -> Option<(u32, String, bool)> {
             let focused = foreground_pid == Some(pid) || title_matches;
             Some((pid, game.name.clone(), focused))
         })
+}
+
+fn update_game_process_watch(
+    watch: &mut Option<(u32, HANDLE)>,
+    active_pid: Option<u32>,
+    ring: &mut RingBuffer,
+) {
+    unsafe {
+        if let Some((pid, handle)) = *watch {
+            if WaitForSingleObject(handle, 0) == WAIT_OBJECT_0 {
+                let mut exit_code = 0u32;
+                if GetExitCodeProcess(handle, &mut exit_code).is_ok() && exit_code != 0 {
+                    ring.tag_game_crash(exit_code);
+                    warn!("Game process pid={pid} exited abnormally (code={exit_code})");
+                }
+                let _ = CloseHandle(handle);
+                *watch = None;
+            } else if active_pid != Some(pid) {
+                let _ = CloseHandle(handle);
+                *watch = None;
+            }
+        }
+        if watch.is_none() {
+            if let Some(pid) = active_pid {
+                if let Ok(handle) = OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_ACCESS_RIGHTS(0x0010_0000),
+                    false,
+                    pid,
+                ) {
+                    *watch = Some((pid, handle));
+                }
+            }
+        }
+    }
 }
 
 fn poll_cmd_mailbox() -> Vec<String> {
@@ -396,6 +434,12 @@ fn run_daemon() -> Result<()> {
     let mut telemetry = TelemetryCollector::new();
     let mic_muted_flag = Arc::new(AtomicBool::new(false));
     let mut game_state = configured_game(&cfg);
+    let mut game_process_watch = None;
+    update_game_process_watch(
+        &mut game_process_watch,
+        game_state.as_ref().map(|game| game.0),
+        &mut ring,
+    );
     let game_pid = Arc::new(AtomicU32::new(0));
     let discord_pid = Arc::new(AtomicU32::new(0));
     let mut audio_mgr = audio::AudioCaptureManager::start(
@@ -695,6 +739,7 @@ fn run_daemon() -> Result<()> {
             && !privacy_paused
             && last_telemetry_at.elapsed() >= Duration::from_secs(1)
         {
+            telemetry.set_frame_target(game_state.as_ref().map(|game| game.0));
             last_sample =
                 telemetry.sample(started_at.elapsed().as_secs_f64(), last_encode_latency_ms);
             ring.push_telemetry(last_sample.clone());
@@ -704,6 +749,11 @@ fn run_daemon() -> Result<()> {
         // Write live heartbeat status JSON once per second for the UI.
         if last_status_at.elapsed() >= Duration::from_secs(1) {
             game_state = configured_game(&cfg);
+            update_game_process_watch(
+                &mut game_process_watch,
+                game_state.as_ref().map(|game| game.0),
+                &mut ring,
+            );
             game_pid.store(
                 game_state.as_ref().map(|g| g.0).unwrap_or(0),
                 Ordering::Relaxed,
@@ -808,6 +858,11 @@ fn run_daemon() -> Result<()> {
     }
 
     audio_mgr.stop();
+    if let Some((_, handle)) = game_process_watch.take() {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+    }
     drop(encoder);
     drop(capture);
 

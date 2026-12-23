@@ -1086,6 +1086,12 @@ html, body, #root {
   bottom: 4px;
 }
 
+.marker-crash {
+  background: #ff5c76;
+  top: auto;
+  bottom: 4px;
+}
+
 .timeline-labels {
   display: flex;
   justify-content: space-between;

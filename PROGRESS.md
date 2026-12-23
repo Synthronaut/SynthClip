@@ -98,7 +98,7 @@ All core modules are now built and compiled in release mode:
 ### Replay Audio Storage Correction
 - Rolling audio uses rotating 32 kbps Opus chunks under `<buffer_dir>\audio_ring\{game,discord,microphone}` and follows the configured 1–60 minute gameplay replay window.
 - Discord and microphone tracks are captured only while gameplay or an explicit manual session is active. There is no standalone voice recorder or independent Discord buffer.
-- Saved clips export independent Game, optional Discord, and microphone tracks. Full-session capture temporarily writes WAV audio tracks before muxing.
+- Saved clips export independent Game, optional Discord, and microphone tracks. Full-session audio streams directly to 32 kbps Opus files and is encoded to AAC during final MP4 muxing.
 - The Settings estimate includes all three rolling Opus tracks; the editor export estimate follows trim duration and playback speed.
 
 ---
@@ -110,7 +110,7 @@ All core modules are now built and compiled in release mode:
 - Game process discovery now builds one process-name map per refresh instead of taking a process snapshot once per configured game. Changes to game profiles and voice/recovery settings reload in the running daemon.
 - Discord comms and microphone are optional gameplay audio tracks. Their rings now follow the replay window and use 32 kbps Opus chunks, eliminating the standalone 60-minute voice buffer that could consume about 1.38 GB/hour as PCM.
 - CLI clip discovery now walks the nested game/clip directory structure. CLI music edits now mix music with source audio, and Fireshare publish uses the documented upload-token route, derives the Fireshare video URL from its documented ID format, copies the URL to the Windows clipboard, and records it in clip metadata when available.
-- Telemetry now calls the recorded metric **encoder latency**. The UI no longer presents encoder call duration as game frame time or auto-tags it as an in-game stutter. ETW game frame-time collection remains unimplemented.
+- Telemetry now calls the recorded metric **encoder latency**. The UI no longer presents encoder call duration as game frame time or auto-tags it as an in-game stutter. PresentMon ETW frame-time collection has since been added (see the latest pass below).
 - The game browser no longer puts unassociated clips in every game collection. The global Auto Low-Light setting now runs the editor’s brightness analysis when a clip is opened.
 - Encoder setting saves now tell the user when a recorder restart is required. Daemon discovery no longer depends on a hardcoded user checkout path.
 - UI clip operations now restrict editing, telemetry reads, playback, and deletion to valid clip folders in the configured library. Permanent deletion requires confirmation; opening files and links no longer passes user-controlled strings through `cmd.exe`.
@@ -127,8 +127,16 @@ All core modules are now built and compiled in release mode:
 
 ### Remaining acceptance gates
 - Run the gameplay performance benchmark in Star Citizen and Tarkov. The target FPS/VRAM criteria have not been measured in this pass.
-- Add ETW game frame-time collection and audio-level peak timestamps for CLI inspection.
+- Confirm ETW game frame-time collection and audio-level peak timestamps on a supported host.
 - Complete end-to-end Fireshare upload/share verification with a configured token.
 - Steam game profiles without executable names still rely on foreground title matching. Process-path based identification and packaging the daemon beside a distributable UI installer remain unfinished.
 - No Pira integration exists in this repository; the user confirmed they do not know what Pira is, so Oracle Fireshare remains the only server integration.
 - The available `sample_star_citizen` metadata identifies its Game audio as generated ambience and its microphone lane as silent. It is an editor/demo fixture, not a real gameplay/audio validation clip; its synthetic VRAM timeline is also not benchmark evidence.
+
+### Latest completion pass — audio footprint, AI editing, and diagnostics
+- Manual-session Game, Discord, and microphone tracks stream directly to Opus instead of storing uncompressed PCM/WAV. Live audio is configured at 32 kbps per lane (about 14 MB/hour/lane); final AAC output is capped at 128 kbps for Game and 64 kbps for each optional lane (256 kbps combined / about 115 MB/hour).
+- Added on-demand per-track audio peak timestamps to `inspect`, plus AI CLI controls for named-track mute/volume, trim, timed silence/beep/quack censoring, music mixing, and output selection. Censor ranges are translated from source clip timestamps into the trimmed output timeline.
+- Added PresentMon ETW frame intervals to telemetry, a pinned-checksum installer script, distinct UI charting for frame time versus encoder latency, and >50 ms frame-time markers. ETW values remain unavailable when the Windows account cannot read presentation events.
+- Added abnormal game-process exit markers and a telemetry burn-in path in the editor. Removed unused SteamGridDB credential and per-game encoder override fields.
+- Updated `FEATURE_AUDIT.md` with source-complete features and the remaining distribution and host acceptance gates.
+- Verification: `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `npm run build`, and isolated Tauri release build pass. The Rust CLI/daemon release build is being verified. ETW access, real game capture/load, Fireshare authenticated upload, and clean-machine packaging still need their respective host/environment checks.

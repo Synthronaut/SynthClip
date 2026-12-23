@@ -9,7 +9,9 @@ use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
@@ -68,12 +70,18 @@ impl DxgiCapture {
             let coords = output_desc.DesktopCoordinates;
             let src_width = (coords.right - coords.left) as u32;
             let src_height = (coords.bottom - coords.top) as u32;
-            info!("Monitor #{monitor_index} coords: ({}, {}) -> ({}, {}) = {src_width}x{src_height}",
-                coords.left, coords.top, coords.right, coords.bottom);
+            info!(
+                "Monitor #{monitor_index} coords: ({}, {}) -> ({}, {}) = {src_width}x{src_height}",
+                coords.left, coords.top, coords.right, coords.bottom
+            );
 
             // NVENC NV12 requires even dimensions.
             let out_width = if req_width == 0 { src_width } else { req_width } & !1;
-            let out_height = if req_height == 0 { src_height } else { req_height } & !1;
+            let out_height = if req_height == 0 {
+                src_height
+            } else {
+                req_height
+            } & !1;
 
             let output1: IDXGIOutput1 = output.cast().context("cast IDXGIOutput1")?;
             let duplication = output1
@@ -87,7 +95,10 @@ impl DxgiCapture {
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
                 CPUAccessFlags: 0,
@@ -106,7 +117,10 @@ impl DxgiCapture {
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_NV12,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
                 CPUAccessFlags: 0,
@@ -119,15 +133,23 @@ impl DxgiCapture {
             let nv12_texture = nv12_texture.context("Failed to create NV12 VRAM texture")?;
 
             // Fixed-function D3D11 Video Processor: zero-CUDA BGRA -> NV12 + GPU scaling.
-            let video_device: ID3D11VideoDevice = device.cast().context("cast ID3D11VideoDevice")?;
-            let video_context: ID3D11VideoContext = context.cast().context("cast ID3D11VideoContext")?;
+            let video_device: ID3D11VideoDevice =
+                device.cast().context("cast ID3D11VideoDevice")?;
+            let video_context: ID3D11VideoContext =
+                context.cast().context("cast ID3D11VideoContext")?;
 
             let vp_content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                 InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-                InputFrameRate: DXGI_RATIONAL { Numerator: fps, Denominator: 1 },
+                InputFrameRate: DXGI_RATIONAL {
+                    Numerator: fps,
+                    Denominator: 1,
+                },
                 InputWidth: src_width,
                 InputHeight: src_height,
-                OutputFrameRate: DXGI_RATIONAL { Numerator: fps, Denominator: 1 },
+                OutputFrameRate: DXGI_RATIONAL {
+                    Numerator: fps,
+                    Denominator: 1,
+                },
                 OutputWidth: out_width,
                 OutputHeight: out_height,
                 Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
@@ -161,15 +183,32 @@ impl DxgiCapture {
                 right: out_width as i32,
                 bottom: out_height as i32,
             };
-            video_context.VideoProcessorSetStreamSourceRect(&video_processor, 0, true, Some(&src_rect));
-            video_context.VideoProcessorSetStreamDestRect(&video_processor, 0, true, Some(&dst_rect));
-            video_context.VideoProcessorSetOutputTargetRect(&video_processor, true, Some(&dst_rect));
+            video_context.VideoProcessorSetStreamSourceRect(
+                &video_processor,
+                0,
+                true,
+                Some(&src_rect),
+            );
+            video_context.VideoProcessorSetStreamDestRect(
+                &video_processor,
+                0,
+                true,
+                Some(&dst_rect),
+            );
+            video_context.VideoProcessorSetOutputTargetRect(
+                &video_processor,
+                true,
+                Some(&dst_rect),
+            );
 
             let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                 FourCC: 0,
                 ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 },
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: 0,
+                    },
                 },
             };
             let mut input_view: Option<ID3D11VideoProcessorInputView> = None;
@@ -198,7 +237,8 @@ impl DxgiCapture {
                     Some(&mut output_view),
                 )
                 .context("CreateVideoProcessorOutputView(nv12_texture) failed")?;
-            let output_view = output_view.context("CreateVideoProcessorOutputView returned null")?;
+            let output_view =
+                output_view.context("CreateVideoProcessorOutputView returned null")?;
 
             info!(
                 "DXGI Desktop Duplication ready: monitor #{monitor_index} ({src_width}x{src_height}) -> NV12 ({out_width}x{out_height}) via D3D11 VideoProcessor (zero-copy VRAM)"

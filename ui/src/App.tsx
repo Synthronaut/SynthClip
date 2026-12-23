@@ -281,7 +281,7 @@ export default function App() {
   const vramTotalGb = status && status.vram_total_mb > 0 ? status.vram_total_mb / 1024 : 10;
   const replaySeconds = config?.replay_buffer_seconds ?? 120;
   const videoBytesPerSecond = (config?.bitrate_kbps ?? 16000) * 1000 / 8;
-  const sessionAudioBytesPerSecond = 48_000 * 2 * 2 * 3;
+  const sessionAudioBytesPerSecond = 192_000 / 8 * 3;
   const estimatedReplayVideoBytes = videoBytesPerSecond * replaySeconds;
   const oneTrackBytesPerSecond = 32_000 / 8;
   const estimatedReplayAudioBytes = oneTrackBytesPerSecond * replaySeconds * 3;
@@ -797,12 +797,12 @@ export default function App() {
                     <strong>~{fmtSize(estimatedReplayVideoBytes + estimatedReplayAudioBytes)}</strong>
                   </div>
                   <div>
-                    <span>Full-session recording</span>
+                    <span>Full-session clip</span>
                     <strong>~{fmtSize(estimatedFullSessionBytesPerHour)} / hour</strong>
                   </div>
                 </div>
                 <small>
-                  Replay audio uses three 32 kbps Opus tracks (game, optional Discord comms, and microphone) during gameplay or manual recording. Full-session capture temporarily writes PCM WAV tracks before muxing; its estimate reflects that peak working storage. Actual video size varies with encoder output.
+                  Replay audio uses a 32 kbps Opus rolling buffer. Full-session audio streams directly to Opus, then exports as AAC at up to 128 kbps for game audio and 64 kbps each for Discord and microphone (256 kbps combined). Actual video size varies with encoder output.
                 </small>
               </div>
               <div className="control-row">
@@ -842,19 +842,6 @@ export default function App() {
                   className="input"
                   value={config.fireshare_url}
                   onChange={(e) => handleSaveConfig({ ...config, fireshare_url: e.target.value })}
-                />
-              </div>
-              <div className="control-row">
-                <div className="control-label">
-                  <strong>SteamGridDB API Key (Optional)</strong>
-                  <small>Optional custom vertical game cover art</small>
-                </div>
-                <input
-                  className="input"
-                  type="password"
-                  placeholder="Optional"
-                  value={config.steamgriddb_api_key}
-                  onChange={(e) => handleSaveConfig({ ...config, steamgriddb_api_key: e.target.value })}
                 />
               </div>
               <div style={{ marginTop: 12 }}>

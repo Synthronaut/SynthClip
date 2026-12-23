@@ -3,9 +3,12 @@
 ## Capture controls
 - Set the rolling replay window in **Settings → Replay Buffer (minutes)**. The supported range is 1–60 minutes; video and independent Game / optional Discord comms / microphone Opus audio tracks are buffered on the configured NVMe drive while a game or manual session is recording. `Alt + Num 1` saves that recent window.
 - Discord audio is captured only as an optional track alongside gameplay or an explicit manual recording. It has no standalone recording mode or longer voice buffer.
+- Game, Discord, and microphone audio are captured to Opus during replay and manual sessions. Final clip audio is AAC: 128 kbps for the game lane and 64 kbps for each optional Discord/microphone lane.
 - The storage estimate below the recording controls recalculates from the selected video bitrate and replay window. It shows rolling video, three 32 kbps audio tracks, the combined buffer, and full-session recording space per hour.
 - In the Clip Editor, the export size estimate follows the selected trim and playback speed and scales from the source clip’s average size; it is labeled approximate because effects and audio edits alter the result.
 - **Record Full Session** on the Capture dashboard starts capture and saves the entire session when pressed again. `Alt + Num 3` is the matching global hotkey. Game, Discord, and microphone audio are retained as separate tracks for the session.
+- `synthclip inspect <id> --json` reports clip metadata, telemetry markers, and loud audio moments by track. Example edit controls: `--mute-track Discord`, `--track-volume Discord=0.5`, and `--censor 'Discord@00:10-00:12@beep'`.
+- To enable real game frame timing, run `powershell -ExecutionPolicy Bypass -File .\scripts\install-presentmon.ps1` once. It installs the official PresentMon 2.6.1 x64 executable at `D:\SynthClip\tools\PresentMon-2.6.1-x64.exe` and checks its pinned SHA-256. PresentMon reads Windows ETW presentation events; if Windows denies ETW access, hardware telemetry still works and game frame time is omitted.
 - The project repository is [SynthClip on GitHub](https://github.com/Synthronaut/SynthClip).
 
 ## Source repository

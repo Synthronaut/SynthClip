@@ -49,7 +49,7 @@ impl NvencPreset {
     }
 }
 
-/// Per-game profile for auto-record / ignore and optional resolution/FPS overrides.
+/// Per-game profile for auto-record / ignore and artwork.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameProfile {
     pub id: String,
@@ -57,9 +57,6 @@ pub struct GameProfile {
     pub exe_name: String,
     pub install_dir: String,
     pub record_enabled: bool,
-    pub override_width: Option<u32>,
-    pub override_height: Option<u32>,
-    pub override_fps: Option<u32>,
     pub cover_url: Option<String>,
 }
 
@@ -102,8 +99,6 @@ pub struct SynthClipConfig {
     pub fireshare_url: String,
     /// Optional Fireshare username for uploads.
     pub fireshare_username: String,
-    /// Optional SteamGridDB API key for game card cover art.
-    pub steamgriddb_api_key: String,
     /// Discovered / configured game profiles.
     pub games: Vec<GameProfile>,
 }
@@ -130,7 +125,6 @@ impl Default for SynthClipConfig {
             crash_grace_seconds: 300,
             fireshare_url: "https://synthclip.158-101-88-35.sslip.io".to_string(),
             fireshare_username: "admin".to_string(),
-            steamgriddb_api_key: String::new(),
             games: Vec::new(),
         }
     }
@@ -240,6 +234,23 @@ pub fn find_ffprobe() -> Option<PathBuf> {
     None
 }
 
+/// Locate the optional PresentMon ETW collector used for per-game frame timing.
+pub fn find_presentmon() -> Option<PathBuf> {
+    let mut candidates = vec![PathBuf::from(
+        r"D:\SynthClip\tools\PresentMon-2.6.1-x64.exe",
+    )];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("PresentMon-2.6.1-x64.exe"));
+            candidates.push(parent.join("tools").join("PresentMon-2.6.1-x64.exe"));
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        candidates.extend(std::env::split_paths(&path).map(|dir| dir.join("PresentMon.exe")));
+    }
+    candidates.into_iter().find(|path| path.is_file())
+}
+
 /// Describes one audio track stored alongside a clip.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackMeta {
@@ -267,6 +278,8 @@ pub struct TelemetrySample {
     pub gpu_temp_c: f32,
     pub cpu_pct: f32,
     pub ram_used_mb: f64,
+    #[serde(default)]
+    pub game_frame_time_ms: Option<f32>,
     #[serde(alias = "frame_time_ms")]
     pub encode_latency_ms: f32,
 }

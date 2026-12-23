@@ -7,9 +7,6 @@ export interface GameProfile {
   exe_name: string;
   install_dir: string;
   record_enabled: boolean;
-  override_width: number | null;
-  override_height: number | null;
-  override_fps: number | null;
   cover_url: string | null;
 }
 
@@ -33,7 +30,6 @@ export interface SynthClipConfig {
   crash_grace_seconds: number;
   fireshare_url: string;
   fireshare_username: string;
-  steamgriddb_api_key: string;
   games: GameProfile[];
 }
 
@@ -131,5 +127,6 @@ export interface TelemetrySample {
   gpu_temp_c: number;
   cpu_pct: number;
   ram_used_mb: number;
+  game_frame_time_ms?: number | null;
   encode_latency_ms: number;
 }
